@@ -35,6 +35,8 @@ delta. `--source fake:scenario` gives a scripted deterministic machine for tests
 `manager scenarios` lists the scenarios. `--json` and `--csv` are safe for agents and scripts
 (with spreadsheet formula prefixes neutralised).
 
+![manager window](screenshots/manager-window.png)
+
 Keyboard shortcuts (also shown with `F1` in the app):
 
 <!-- keymap:start -->
@@ -49,7 +51,9 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `p` | lower / restore priority |
 | `Delete` | end task (confirmation required) |
 | `Shift+Delete` | force kill (confirmation required) |
-| `]` | next sort column |
+| `click a column header` | sort by that column (click again to reverse) |
+| `] / [` | next / previous sort column |
+| `r` | reverse the current sort |
 | `t` | cycle flat / tree / apps view |
 | `Ctrl+1 / Ctrl+2` | processes / performance tab |
 | `Ctrl+T` | light / dark theme |

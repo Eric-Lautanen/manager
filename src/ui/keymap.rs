@@ -105,7 +105,16 @@ pub const SECTIONS: &[Section] = &[
             Binding::key("p", "lower / restore priority", plain(Key::Char('p'))),
             Binding::prose("Delete", "end task (confirmation required)"),
             Binding::prose("Shift+Delete", "force kill (confirmation required)"),
-            Binding::key("]", "next sort column", plain(Key::Char(']'))),
+            Binding::prose(
+                "click a column header",
+                "sort by that column (click again to reverse)",
+            ),
+            Binding::key(
+                "] / [",
+                "next / previous sort column",
+                plain(Key::Char(']')),
+            ),
+            Binding::key("r", "reverse the current sort", plain(Key::Char('r'))),
             Binding::key("t", "cycle flat / tree / apps view", plain(Key::Char('t'))),
         ],
     },

@@ -24,14 +24,18 @@ use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-const ROW_H: f32 = 26.0;
-const HEADER_Y: f32 = 118.0;
-const ROW_Y: f32 = 146.0;
+const ROW_H: f32 = 28.0;
+const TITLE_H: f32 = 34.0;
 const SUMMARY_H: f32 = 78.0;
+const SEARCH_H: f32 = 34.0;
+const HEADER_Y: f32 = TITLE_H + SUMMARY_H + SEARCH_H; // 146
+const ROW_Y: f32 = HEADER_Y + 26.0; // 172
+const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
+const FOOTER_H: f32 = 26.0;
 const MIN_WIDTH: f32 = 640.0;
 
 fn key_label(key: Key, mods: Modifiers) -> String {
@@ -104,7 +108,7 @@ impl ViewMode {
 struct RowView<'a> {
     process: &'a ProcessRecord,
     label: String,
-    memory: u64,
+    memory: Metric<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +126,25 @@ impl SortKey {
             Self::Memory => Self::Name,
             Self::Name => Self::Pid,
             Self::Pid => Self::Cpu,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Cpu => Self::Pid,
+            Self::Memory => Self::Cpu,
+            Self::Name => Self::Memory,
+            Self::Pid => Self::Name,
+        }
+    }
+
+    fn from_column(column: usize) -> Option<Self> {
+        match column {
+            0 => Some(Self::Pid),
+            1 => Some(Self::Name),
+            3 => Some(Self::Cpu),
+            4 => Some(Self::Memory),
+            _ => None,
         }
     }
 }
@@ -227,6 +250,7 @@ pub struct App {
     capabilities: Vec<Capability>,
     tab: Tab,
     sort: SortKey,
+    sort_ascending: bool,
     view_mode: ViewMode,
     selection: Option<ProcessId>,
     search: String,
@@ -307,6 +331,7 @@ impl App {
             capabilities,
             tab,
             sort,
+            sort_ascending: false,
             view_mode: ViewMode::Flat,
             selection: None,
             search: String::new(),
@@ -358,7 +383,7 @@ impl App {
                     rows.push(RowView {
                         process: p,
                         label: p.display_name(),
-                        memory: p.mem.value().unwrap_or(0),
+                        memory: p.mem,
                     });
                 }
             }
@@ -372,15 +397,39 @@ impl App {
                     .into_iter()
                     .filter(|g| g.members.iter().any(|p| ids.contains(&p.id)))
                     .collect();
+                let down = !self.sort_ascending;
                 groups.sort_by(|a, b| match self.sort {
-                    SortKey::Cpu => b.members[0]
-                        .cpu_pct
-                        .value()
-                        .unwrap_or(-1.0)
-                        .total_cmp(&a.members[0].cpu_pct.value().unwrap_or(-1.0)),
-                    SortKey::Memory => b.memory.cmp(&a.memory),
-                    SortKey::Name => a.name.cmp(&b.name),
-                    SortKey::Pid => a.members[0].id.pid.cmp(&b.members[0].id.pid),
+                    SortKey::Cpu => {
+                        let x = a.members[0].cpu_pct.value().unwrap_or(-1.0);
+                        let y = b.members[0].cpu_pct.value().unwrap_or(-1.0);
+                        if down {
+                            y.total_cmp(&x)
+                        } else {
+                            x.total_cmp(&y)
+                        }
+                    }
+                    SortKey::Memory => {
+                        if down {
+                            b.memory.cmp(&a.memory)
+                        } else {
+                            a.memory.cmp(&b.memory)
+                        }
+                    }
+                    SortKey::Name => {
+                        if down {
+                            b.name.cmp(&a.name)
+                        } else {
+                            a.name.cmp(&b.name)
+                        }
+                    }
+                    SortKey::Pid => {
+                        let (x, y) = (a.members[0].id.pid, b.members[0].id.pid);
+                        if down {
+                            y.cmp(&x)
+                        } else {
+                            x.cmp(&y)
+                        }
+                    }
                 });
                 for group in groups {
                     let mark = if group.heuristic { " ~" } else { "" };
@@ -392,7 +441,7 @@ impl App {
                             mark,
                             group.members.len()
                         ),
-                        memory: group.memory,
+                        memory: Metric::Value(group.memory),
                     });
                 }
             }
@@ -401,18 +450,41 @@ impl App {
     }
 
     fn sort_processes(&self, processes: &mut [&ProcessRecord]) {
+        let down = !self.sort_ascending;
         match self.sort {
             SortKey::Cpu => processes.sort_by(|a, b| {
-                b.cpu_pct
-                    .value()
-                    .unwrap_or(-1.0)
-                    .total_cmp(&a.cpu_pct.value().unwrap_or(-1.0))
+                let (x, y) = (
+                    a.cpu_pct.value().unwrap_or(-1.0),
+                    b.cpu_pct.value().unwrap_or(-1.0),
+                );
+                if down {
+                    y.total_cmp(&x)
+                } else {
+                    x.total_cmp(&y)
+                }
             }),
-            SortKey::Memory => {
-                processes.sort_by_key(|p| std::cmp::Reverse(p.mem.value().unwrap_or(0)))
-            }
-            SortKey::Name => processes.sort_by_key(|p| p.name.clone()),
-            SortKey::Pid => processes.sort_by_key(|p| p.id.pid),
+            SortKey::Memory => processes.sort_by(|a, b| {
+                let (x, y) = (a.mem.value().unwrap_or(0), b.mem.value().unwrap_or(0));
+                if down {
+                    y.cmp(&x)
+                } else {
+                    x.cmp(&y)
+                }
+            }),
+            SortKey::Name => processes.sort_by(|a, b| {
+                if down {
+                    b.name.cmp(&a.name)
+                } else {
+                    a.name.cmp(&b.name)
+                }
+            }),
+            SortKey::Pid => processes.sort_by(|a, b| {
+                if down {
+                    b.id.pid.cmp(&a.id.pid)
+                } else {
+                    a.id.pid.cmp(&b.id.pid)
+                }
+            }),
         }
     }
 
@@ -427,7 +499,7 @@ impl App {
             rows.push(RowView {
                 process: node.process,
                 label: format!("{indent}{}", node.process.display_name()),
-                memory: node.process.mem.value().unwrap_or(0),
+                memory: node.process.mem,
             });
         }
         for child in &node.children {
@@ -446,11 +518,12 @@ impl App {
             .unwrap_or(0);
         let next = (current as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize;
         self.selection = Some(rows[next].process.id);
-        let top = (self.scroll / ROW_H) as i32;
+        let top = (self.scroll / (ROW_H * self.scale)) as i32;
         if next as i32 <= top {
-            self.scroll = (next as f32 * ROW_H).max(0.0);
+            self.scroll = (next as f32 * ROW_H * self.scale).max(0.0);
         } else if (next as f32 * ROW_H) > self.scroll + (self.height - ROW_Y - 40.0).max(80.0) {
-            self.scroll = next as f32 * ROW_H - (self.height - ROW_Y - 80.0).max(80.0);
+            self.scroll = next as f32 * ROW_H * self.scale
+                - (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
         }
     }
 
@@ -476,15 +549,18 @@ impl App {
         // Freeze while the pointer is over the list (and while paused) so rows never jump
         // under the cursor while the user is aiming at one. Ctrl-held freeze is deferred:
         // the copied event vocabulary has no KeyUp event (editor finding U1).
+        let mut changed = false;
         if !self.paused && !self.hover_list {
             if let Some(snap) = latest {
                 self.snapshot = snap;
+                changed = true;
             }
         }
         if !self.alert_rules.is_empty() {
             let fired =
                 crate::alert::evaluate(&self.snapshot, &self.alert_rules, &mut self.alert_state);
             self.alerts_fired = fired.into_iter().map(|f| f.message).collect();
+            changed |= !self.alerts_fired.is_empty();
         }
         if self.theme_auto && platform::system_prefers_dark() != (self.theme.bg == Theme::dark().bg)
         {
@@ -493,6 +569,10 @@ impl App {
             } else {
                 Theme::light()
             };
+            changed = true;
+        }
+        if changed {
+            host.request_redraw();
         }
     }
 
@@ -697,7 +777,15 @@ impl App {
             }
             Key::Char('1') if mods.ctrl => self.set_tab(Tab::Processes),
             Key::Char('2') if mods.ctrl => self.set_tab(Tab::Performance),
-            Key::Char(']') => self.sort = self.sort.next(),
+            Key::Char(']') => {
+                self.sort = self.sort.next();
+                self.sort_ascending = false;
+            }
+            Key::Char('[') => {
+                self.sort = self.sort.prev();
+                self.sort_ascending = false;
+            }
+            Key::Char('r') => self.sort_ascending = !self.sort_ascending,
             Key::Char('t') => self.view_mode = self.view_mode.next(),
             Key::Char('i') | Key::Enter => self.show_detail = !self.show_detail,
             Key::Char('w') => self.show_why = !self.show_why,
@@ -768,7 +856,7 @@ impl App {
                 x,
                 y + 50.0 * self.scale,
                 TextSpec {
-                    size: 18.0 * self.scale,
+                    size: 20.0 * self.scale,
                     style: FontStyle::Regular,
                     color: self.theme.fg,
                 },
@@ -776,7 +864,7 @@ impl App {
         };
         let cols = [24.0, 210.0, 396.0, 582.0];
         label(canvas, "CPU".into(), cols[0]);
-        value(canvas, format!("{}", s.cpu_total), cols[0]);
+        value(canvas, format_cpu(s.cpu_total), cols[0]);
         label(canvas, "MEMORY".into(), cols[1]);
         value(
             canvas,
@@ -814,18 +902,20 @@ impl App {
         };
         let mut x = 12.0 * self.scale;
         for (text, w) in [
-            ("PID", 70.0),
-            ("NAME", 280.0),
-            ("STATE", 120.0),
-            ("CPU%", 80.0),
-            ("MEMORY", 110.0),
-            ("THREADS", 80.0),
-            ("CPU TIME", 90.0),
-            ("AGE", 70.0),
+            ("PID", COLUMN_WIDTHS[0]),
+            ("NAME", COLUMN_WIDTHS[1]),
+            ("STATE", COLUMN_WIDTHS[2]),
+            ("CPU%", COLUMN_WIDTHS[3]),
+            ("MEMORY", COLUMN_WIDTHS[4]),
+            ("THREADS", COLUMN_WIDTHS[5]),
+            ("CPU TIME", COLUMN_WIDTHS[6]),
+            ("AGE", COLUMN_WIDTHS[7]),
         ] {
             canvas.draw_text(&self.fonts, text, x, y, spec);
             x += w * self.scale;
         }
+        let cmd_x = 12.0 * self.scale + COLUMN_WIDTHS.iter().sum::<f32>() * self.scale;
+        canvas.draw_text(&self.fonts, "COMMAND LINE", cmd_x, y, spec);
         canvas.fill_rect(
             Rect::new(0.0, y + 6.0 * self.scale, self.width, 1.0 * self.scale),
             self.theme.rule,
@@ -835,16 +925,21 @@ impl App {
     fn paint_rows(&self, canvas: &mut Canvas) {
         let rows = self.rows();
         let top = ROW_Y * self.scale;
-        let visible = ((self.height - top) / (ROW_H * self.scale)).ceil() as usize + 1;
+        let visible = ((self.height - FOOTER_H * self.scale - top) / (ROW_H * self.scale)).ceil()
+            as usize
+            + 1;
         let first = (self.scroll / (ROW_H * self.scale)) as usize;
         let spec = TextSpec {
-            size: 12.0 * self.scale,
+            size: 13.0 * self.scale,
             style: FontStyle::Regular,
             color: self.theme.fg,
         };
         for (i, row) in rows.iter().skip(first).take(visible).enumerate() {
             let p = row.process;
             let y = top + (first + i) as f32 * ROW_H * self.scale;
+            if y + ROW_H * self.scale > self.height - FOOTER_H * self.scale {
+                break;
+            }
             if self.selection == Some(p.id) {
                 canvas.fill_rect(
                     Rect::new(0.0, y, self.width, ROW_H * self.scale),
@@ -855,18 +950,42 @@ impl App {
                 p.id.pid.to_string(),
                 truncate(&row.label, 32),
                 p.state.as_str().to_owned(),
-                format_metric(p.cpu_pct, 1),
-                format_bytes(Metric::Value(row.memory)),
+                format_cpu(p.cpu_pct),
+                format_bytes(row.memory),
                 format_metric(p.threads, 0),
-                format_metric(p.cpu_time, 1),
+                format_duration(p.cpu_time),
                 format_duration(p.age_secs),
             ];
             let mut x = 12.0 * self.scale;
             for (j, text) in cols.iter().enumerate() {
-                let w = [70.0, 280.0, 120.0, 80.0, 110.0, 80.0, 90.0, 70.0][j] * self.scale;
-                canvas.draw_text(&self.fonts, text, x, y + 18.0 * self.scale, spec);
+                let w = COLUMN_WIDTHS[j] * self.scale;
+                if j == 3 {
+                    if let Some(cpu) = p.cpu_pct.value() {
+                        let accent = self.theme.accent;
+                        let alpha = (cpu.clamp(0.0, 100.0) / 100.0 * 46.0) as u8;
+                        canvas.fill_rect(
+                            Rect::new(
+                                x - 2.0 * self.scale,
+                                y + 2.0 * self.scale,
+                                w - 4.0 * self.scale,
+                                ROW_H * self.scale - 4.0 * self.scale,
+                            ),
+                            crate::gfx::color::Color::rgba(accent.r, accent.g, accent.b, alpha),
+                        );
+                    }
+                }
+                canvas.draw_text(&self.fonts, text, x, y + 19.0 * self.scale, spec);
                 x += w;
             }
+            let text = format_metric(p.cmdline.clone(), 0);
+            let chars = ((self.width - x - 12.0 * self.scale) / (7.0 * self.scale)) as usize;
+            canvas.draw_text(
+                &self.fonts,
+                &truncate(&text, chars.max(8)),
+                x,
+                y + 19.0 * self.scale,
+                spec,
+            );
         }
         for (i, exited) in self.snapshot.exited.iter().take(visible).enumerate() {
             let y = top + (first + rows.len() + i) as f32 * ROW_H * self.scale;
@@ -909,32 +1028,41 @@ impl App {
                 color: self.theme.fg,
             },
         );
+        let stream = if self.paused {
+            "paused"
+        } else if self.hover_list {
+            "frozen (hover)"
+        } else {
+            "live"
+        };
+        let sort_name = match self.sort {
+            SortKey::Cpu => "cpu",
+            SortKey::Memory => "mem",
+            SortKey::Name => "name",
+            SortKey::Pid => "pid",
+        };
+        let sort_order = if self.sort_ascending { "↑" } else { "↓" };
+        let limited = if self.capabilities.contains(&Capability::CommandLine)
+            && self.capabilities.contains(&Capability::Owner)
+        {
+            ""
+        } else {
+            " · limited view"
+        };
         let status = format!(
-            "{} processes · {} | {} | {} | {}{}",
+            "{stream} · {} processes · CPU {} · {} · {}{sort_order}{limited} · F1 help · {} µs/tick",
             self.snapshot.processes.len(),
-            format_metric(self.snapshot.system.cpu_total, 1),
+            format_cpu(self.snapshot.system.cpu_total),
             self.view_mode.name(),
-            match self.sort {
-                SortKey::Cpu => "cpu",
-                SortKey::Memory => "mem",
-                SortKey::Name => "name",
-                SortKey::Pid => "pid",
-            },
-            if self.paused { "paused · " } else { "" },
-            if self.capabilities.contains(&Capability::CommandLine)
-                && self.capabilities.contains(&Capability::Owner)
-            {
-                "F1 help"
-            } else {
-                "limited view · F1 help"
-            },
+            sort_name,
+            self.snapshot.own_tick_us,
         );
         if let Some(message) = self.alerts_fired.first() {
             canvas.draw_text(
                 &self.fonts,
                 &format!("alert: {}", truncate(message, 90)),
                 12.0 * self.scale,
-                self.height - 26.0 * self.scale,
+                self.height - FOOTER_H * self.scale - 12.0 * self.scale,
                 TextSpec {
                     size: 11.0 * self.scale,
                     style: FontStyle::Bold,
@@ -1152,7 +1280,8 @@ impl App {
                 "p lower / restore priority",
                 "Delete end task",
                 "Shift+Delete force kill",
-                "] next sort",
+                "]/[ sort columns",
+                "r reverse sort",
                 "Ctrl+T theme",
                 "Ctrl+1/2 tab",
                 "F5 refresh",
@@ -1209,6 +1338,10 @@ impl App {
 
 impl Handler for App {
     fn on_event(&mut self, ev: Event, host: &mut dyn Host) {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos")), test))]
+        let redraw = !matches!(ev, Event::Tick | Event::Frame);
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")), test)))]
+        let redraw = !matches!(ev, Event::Tick);
         match ev {
             Event::Resized {
                 width,
@@ -1251,8 +1384,26 @@ impl Handler for App {
                         TitleHit::Close => host.quit(),
                         _ => {}
                     }
-                } else if y < (HEADER_Y + 8.0) * self.scale {
+                } else if y < HEADER_Y * self.scale {
                     self.search_focus = true;
+                } else if y < ROW_Y * self.scale {
+                    // Click-to-sort: the header columns are hit regions, like Task Manager.
+                    let mut edge = 12.0 * self.scale;
+                    for (column, width) in COLUMN_WIDTHS.iter().enumerate() {
+                        let right = edge + *width * self.scale;
+                        if x >= edge && x < right {
+                            if let Some(key) = SortKey::from_column(column) {
+                                if key == self.sort {
+                                    self.sort_ascending = !self.sort_ascending;
+                                } else {
+                                    self.sort = key;
+                                    self.sort_ascending = false;
+                                }
+                            }
+                            break;
+                        }
+                        edge = right;
+                    }
                 } else if button == MouseButton::Left {
                     let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
                     let first = (self.scroll / (ROW_H * self.scale)) as usize;
@@ -1276,7 +1427,9 @@ impl Handler for App {
                 }
             }
             Event::Scroll { dy, .. } => {
-                let max = (self.rows().len() as f32 * ROW_H * self.scale - self.height).max(0.0);
+                let max = (self.rows().len() as f32 * ROW_H * self.scale
+                    - (self.height - FOOTER_H * self.scale - ROW_Y * self.scale))
+                    .max(0.0);
                 self.scroll = (self.scroll + dy).clamp(0.0, max);
             }
             Event::Tick => self.on_tick(host),
@@ -1298,6 +1451,9 @@ impl Handler for App {
             }
             Event::CloseRequested => host.quit(),
             _ => {}
+        }
+        if redraw {
+            host.request_redraw();
         }
     }
 
@@ -1343,13 +1499,22 @@ impl Handler for App {
     }
 
     fn cursor_at(&self, x: f32, y: f32) -> crate::ui::event::CursorShape {
-        if y < (HEADER_Y + 8.0) * self.scale {
-            return crate::ui::event::CursorShape::IBeam;
+        use crate::ui::event::CursorShape;
+        // The title bar wins first: a text I-beam over the close button is a real bug.
+        if y <= TITLE_H * self.scale {
+            return if self.title_hit(x, y) == TitleHit::Drag {
+                CursorShape::Arrow
+            } else {
+                CursorShape::Hand
+            };
         }
-        if y <= titlebar::HEIGHT * self.scale && self.title_hit(x, y) != TitleHit::Drag {
-            return crate::ui::event::CursorShape::Hand;
+        if y < HEADER_Y * self.scale {
+            return CursorShape::IBeam;
         }
-        crate::ui::event::CursorShape::Arrow
+        if y < ROW_Y * self.scale {
+            return CursorShape::Hand; // sortable header
+        }
+        CursorShape::Arrow
     }
 
     fn line_step_px(&self) -> f32 {
@@ -1507,6 +1672,14 @@ impl App {
     }
 }
 
+fn format_cpu(m: Metric<f32>) -> String {
+    match m {
+        Metric::Value(v) => format!("{v:.1}%"),
+        Metric::Unavailable(Unavailable::NotYetSampled) => "—".into(),
+        Metric::Unavailable(r) => format!("— ({r})"),
+    }
+}
+
 fn format_metric<T: std::fmt::Display>(m: Metric<T>, _decimals: usize) -> String {
     match m {
         Metric::Value(v) => v.to_string(),
@@ -1569,7 +1742,6 @@ pub fn run_gui() -> ! {
     let first = sampler.tick().expect("first sample");
     let capabilities = sampler.capabilities();
     let (tx, rx) = mpsc::channel::<Snapshot>();
-    let _: Sender<Snapshot> = tx;
     let interval = Settings::load().refresh_ms.max(100);
     let app = App::new(first, capabilities, rx, source_name);
     let flag = app.refresh_flag();
@@ -1638,9 +1810,11 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
     clock.wall.set(1_765_123_201);
     clock.mono.set(1000);
-    let snap = sampler
+    let mut snap = sampler
         .tick()
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
+    // Golden renders must be deterministic: the real sampler timing is measured with Instant.
+    snap.own_tick_us = 0;
     let capabilities = sampler.capabilities();
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(snap);

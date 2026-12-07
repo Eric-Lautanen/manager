@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — debug round
+
+- Fixed window repaints so live sampler snapshots reach the screen.
+- Fixed cursor hit regions and added click-to-sort on column headers.
+- Formatted CPU/time values honestly and reserved a footer so the status line no longer overlaps rows.
+- Added a window-only screenshot helper and a deterministic headless render.
+
 ## 0.1.0 — foundations through Phase 4 (work in progress)
 
 - std-only native process/system manager crate with no dependencies.

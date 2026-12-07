@@ -113,6 +113,23 @@ commandments: when we deviate, we say why here.
   `tmp/editor`. See `docs/PACKAGING.md`.
 - **Soak/performance:** an ignored 5,000-process/120-tick test is available for nightly/CI use.
 
+## 2026-12-07 — Debug round from screenshots
+
+- **Live updates:** the window only repainted on expose/resize because the app never called
+  `Host::request_redraw()` when a sampler snapshot arrived. It now requests a redraw on every
+  new snapshot and on input events; the status line reports `live`, `frozen (hover)` or `paused`
+  plus measured µs/tick. Verified live CPU changing across window-only screenshots.
+- **Cursor and clicks:** the I-beam incorrectly covered the custom title bar; hit-testing now
+  gives Hand over title buttons and sortable header columns, I-beam only over the filter row.
+  Header columns are click-to-sort (click again reverses), with `]`, `[` and `r` equivalents.
+  Verified with synthetic Win32 mouse input at the window's real origin (the window sits at
+  x=320 on this machine, which initially made test clicks land on the wrong column).
+- **Honest values:** unavailable memory no longer renders as `0 B`, CPU shows one decimal plus
+  `%`, CPU time/age use `m/s` and `h/m`, and a command-line column fills the empty right side.
+- **Golden determinism:** headless renders zero the real measured `own_tick_us` before drawing.
+- **Screenshots:** `tools/screenshot.ps1` captures only the manager window (it forces the window
+  on top for the capture). One clean capture is kept at `screenshots/manager-window.png`.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);
