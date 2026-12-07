@@ -19,6 +19,9 @@ manager info <pid>
 manager stats --ledger
 manager why <pid>
 manager kill <pid> --dry-run
+manager suspend <pid>
+manager priority <pid> 10
+manager tame <pid> 10 60
 manager --source fake:churn --fake-clock 1765123200 list
 manager settings launch_at_login=true
 manager settings start_minimized=true
@@ -39,6 +42,9 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `arrows` | move the selection |
 | `Space` | pause / resume updates |
 | `Enter / i` | toggle the detail pane |
+| `w` | why is this running? |
+| `s` | suspend / resume |
+| `p` | lower / restore priority |
 | `Delete` | end task (confirmation required) |
 | `Shift+Delete` | force kill (confirmation required) |
 | `]` | next sort column |

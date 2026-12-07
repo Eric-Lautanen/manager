@@ -14,6 +14,7 @@ use crate::platform::{self, Handler, Host};
 use crate::query;
 use crate::sampler::Sampler;
 use crate::settings::{CpuConvention, Settings};
+use crate::sys::actions::Signal;
 use crate::sys::make_source;
 use crate::time::{Clock, FakeClock, SystemClock};
 use crate::ui::event::{Event, Key, Modifiers, MouseButton, WindowGeometry};
@@ -238,6 +239,7 @@ pub struct App {
     pending: Option<PendingKill>,
     show_help: bool,
     show_detail: bool,
+    show_why: bool,
     show_about: bool,
     palette_open: bool,
     palette_query: String,
@@ -299,6 +301,7 @@ impl App {
             pending: None,
             show_help: false,
             show_detail: false,
+            show_why: false,
             show_about: false,
             palette_open: false,
             palette_query: String::new(),
@@ -538,6 +541,42 @@ impl App {
         }
     }
 
+    fn run_signal(&self, signal: Signal) {
+        let Some(process) = self.selected() else {
+            return;
+        };
+        let pid = process.id.pid;
+        let snapshot = self.snapshot.clone();
+        let dir = io::config_dir(None);
+        thread::spawn(move || {
+            let mut audit = AuditLog::new(&dir);
+            let clock = FakeClock {
+                wall: snapshot.taken_at_wall,
+                mono: snapshot.taken_at_mono,
+            };
+            let _ = act::control(&snapshot, pid, signal, &mut audit, &clock);
+        });
+    }
+
+    fn toggle_priority(&self) {
+        let Some(process) = self.selected() else {
+            return;
+        };
+        let pid = process.id.pid;
+        let lower = process.priority.value().unwrap_or(0) >= 0;
+        let level = if lower { 10 } else { 0 };
+        let snapshot = self.snapshot.clone();
+        let dir = io::config_dir(None);
+        thread::spawn(move || {
+            let mut audit = AuditLog::new(&dir);
+            let clock = FakeClock {
+                wall: snapshot.taken_at_wall,
+                mono: snapshot.taken_at_mono,
+            };
+            let _ = act::priority(&snapshot, pid, level, &mut audit, &clock);
+        });
+    }
+
     fn on_key(&mut self, key: Key, mods: Modifiers, host: &mut dyn Host) {
         if self.palette_open {
             match key {
@@ -630,6 +669,18 @@ impl App {
             Key::Char(']') => self.sort = self.sort.next(),
             Key::Char('t') => self.view_mode = self.view_mode.next(),
             Key::Char('i') | Key::Enter => self.show_detail = !self.show_detail,
+            Key::Char('w') => self.show_why = !self.show_why,
+            Key::Char('s') => {
+                let suspended = self
+                    .selected()
+                    .is_some_and(|p| p.state == crate::model::ProcessState::Stopped);
+                self.run_signal(if suspended {
+                    Signal::Resume
+                } else {
+                    Signal::Suspend
+                });
+            }
+            Key::Char('p') => self.toggle_priority(),
             Key::Delete => {
                 if let Some(id) = self.selection {
                     self.pending = Some(PendingKill {
@@ -839,7 +890,13 @@ impl App {
                 SortKey::Pid => "pid",
             },
             if self.paused { "paused · " } else { "" },
-            "F1 help",
+            if self.capabilities.contains(&Capability::CommandLine)
+                && self.capabilities.contains(&Capability::Owner)
+            {
+                "F1 help"
+            } else {
+                "limited view · F1 help"
+            },
         );
         canvas.draw_text(
             &self.fonts,
@@ -934,8 +991,8 @@ impl App {
             return;
         }
         if let Some(pending) = &self.pending {
-            let w = 420.0 * self.scale;
-            let h = 120.0 * self.scale;
+            let w = 460.0 * self.scale;
+            let h = 180.0 * self.scale;
             let x = (self.width - w) / 2.0;
             let y = (self.height - h) / 2.0;
             let r = Rect::new(x, y, w, h);
@@ -957,17 +1014,70 @@ impl App {
                     color: self.theme.fg,
                 },
             );
+            let affected = act::tree_ids(&self.snapshot, pending.id).len();
+            let preview = format!(
+                "affects {affected} process{}",
+                if affected == 1 { "" } else { "es" }
+            );
+            canvas.draw_text(
+                &self.fonts,
+                &preview,
+                x + 16.0 * self.scale,
+                y + 66.0 * self.scale,
+                TextSpec {
+                    size: 12.0 * self.scale,
+                    style: FontStyle::Regular,
+                    color: self.theme.fg,
+                },
+            );
+            let mut line_y = y + 90.0 * self.scale;
+            for diagnosis in crate::explain::kill_diagnosis(&self.snapshot, pending.id)
+                .iter()
+                .take(3)
+            {
+                canvas.draw_text(
+                    &self.fonts,
+                    &truncate(&diagnosis.text, 64),
+                    x + 16.0 * self.scale,
+                    line_y,
+                    TextSpec {
+                        size: 11.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.muted,
+                    },
+                );
+                line_y += 16.0 * self.scale;
+            }
             canvas.draw_text(
                 &self.fonts,
                 "Enter/Y confirm · N/Esc cancel",
                 x + 16.0 * self.scale,
-                y + 74.0 * self.scale,
+                y + h - 20.0 * self.scale,
                 TextSpec {
                     size: 12.0 * self.scale,
                     style: FontStyle::Regular,
                     color: self.theme.muted,
                 },
             );
+        } else if self.show_why {
+            let x = 24.0 * self.scale;
+            let mut y = ROW_Y * self.scale;
+            if let Some(p) = self.selected() {
+                for line in crate::explain::why_running(&self.snapshot, p.id) {
+                    canvas.draw_text(
+                        &self.fonts,
+                        &format!("[{}] {}", line.confidence, truncate(&line.text, 96)),
+                        x,
+                        y,
+                        TextSpec {
+                            size: 12.0 * self.scale,
+                            style: FontStyle::Regular,
+                            color: self.theme.fg,
+                        },
+                    );
+                    y += 18.0 * self.scale;
+                }
+            }
         } else if self.show_help {
             let x = 24.0 * self.scale;
             let mut y = ROW_Y * self.scale;
@@ -976,6 +1086,9 @@ impl App {
                 "↑/↓ move",
                 "Space pause",
                 "Enter details",
+                "w why is this running?",
+                "s suspend / resume",
+                "p lower / restore priority",
                 "Delete end task",
                 "Shift+Delete force kill",
                 "] next sort",

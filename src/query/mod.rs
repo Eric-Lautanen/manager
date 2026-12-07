@@ -231,6 +231,32 @@ fn matches(term: &Term<'_>, p: &ProcessRecord) -> bool {
     }
 }
 
+/// Parse saved filters from `filters.cfg`: `name = expression` lines.
+pub fn parse_saved_filters(text: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, expression)) = line.split_once('=') else {
+            return Err(format!(
+                "filters.cfg line {}: expected name = expression",
+                line_no + 1
+            ));
+        };
+        let (name, expression) = (name.trim(), expression.trim());
+        if name.is_empty() || expression.is_empty() {
+            return Err(format!(
+                "filters.cfg line {}: empty name or expression",
+                line_no + 1
+            ));
+        }
+        out.insert(name.to_owned(), expression.to_owned());
+    }
+    Ok(out)
+}
+
 pub fn filter<'a>(snapshot: &'a Snapshot, expression: &str) -> Vec<&'a ProcessRecord> {
     if expression.trim().is_empty() {
         return snapshot.processes.iter().collect();
@@ -281,6 +307,13 @@ mod tests {
             .iter()
             .any(|g| g.name == "browser" && g.members.len() == 2));
         assert!(groups.iter().all(|g| !g.heuristic)); // fake source supplies app families
+    }
+
+    #[test]
+    fn saved_filters_parse() {
+        let filters = parse_saved_filters("# saved\nhungry = cpu>50 and mem>100m\n").unwrap();
+        assert_eq!(filters["hungry"], "cpu>50 and mem>100m");
+        assert!(parse_saved_filters("broken line\n").is_err());
     }
 
     #[test]

@@ -27,6 +27,74 @@ impl fmt::Display for ActionError {
     }
 }
 
+/// Set a process's scheduling priority. The value is nice-like: -20 (most favourable) … 19.
+/// Windows maps it onto its coarse priority classes; macOS and Linux use `setpriority`.
+pub fn set_priority(pid: u32, level: i32) -> Result<(), ActionError> {
+    let level = level.clamp(-20, 19);
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_SET_INFORMATION: u32 = 0x0200;
+        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        // SAFETY: OpenProcess returns null or a valid handle, used only by Win32 calls and
+        // closed before return. SetPriorityClass takes no pointers.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return Err(ActionError::Os(GetLastError() as i32));
+            }
+            let class = if level <= -10 {
+                HIGH_PRIORITY_CLASS
+            } else if level < 0 {
+                ABOVE_NORMAL_PRIORITY_CLASS
+            } else if level == 0 {
+                NORMAL_PRIORITY_CLASS
+            } else if level < 10 {
+                BELOW_NORMAL_PRIORITY_CLASS
+            } else {
+                IDLE_PRIORITY_CLASS
+            };
+            let ok = SetPriorityClass(handle, class) != 0;
+            let error = if ok { 0 } else { GetLastError() as i32 };
+            CloseHandle(handle);
+            if ok {
+                Ok(())
+            } else {
+                Err(ActionError::Os(error))
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        const PRIO_PROCESS: i32 = 0;
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: setpriority takes scalar arguments only; a failure is reported with errno.
+        let result = unsafe { setpriority(PRIO_PROCESS, pid, level) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(ActionError::Os(unsafe { *libc_errno_location() }))
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, level);
+        Err(ActionError::Unsupported("priority control"))
+    }
+}
+
 #[cfg(windows)]
 pub fn signal(pid: u32, signal: Signal) -> Result<(), ActionError> {
     use std::ffi::c_void;

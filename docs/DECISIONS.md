@@ -73,6 +73,20 @@ commandments: when we deviate, we say why here.
 - **About (F2):** reports source, last sampler read cost and capability count. `--diagnose` and a
   full About screen with per-metric definitions arrive with packaging.
 
+## 2026-12-07 — Phase 3 scope
+
+- **Control actions:** `suspend`, `resume`, nice-like `priority`, and time-boxed `tame` are
+  implemented with audited per-OS calls and an audit entry. Tame runs in a short-lived thread;
+  the timer is not a resident service. Kill preview shows the affected subtree count and the
+  pure kill diagnostics.
+- **Explain panel (`w`):** uses the pure explain engine (ancestry with start-time validation,
+  context, confidence labels). "Why can't I kill this?" rules are shown in the confirmation panel.
+- **Saved filters:** `filters.cfg` (`name = expression`) and `manager list --filter @name`.
+- **Deferred to Phase 4/5:** connection → PID lookup (`taskr port`), CPU affinity and Windows
+  efficiency mode, elevated relaunch, and the full About/diagnose screen. Elevation is explicitly
+  out of scope by user direction; port lookup needs per-OS connection tables and is not faked.
+  Public beta is therefore gated on the remaining CI/live verification, not claimed at this commit.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

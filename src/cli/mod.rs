@@ -6,8 +6,10 @@ use crate::explain;
 use crate::io::{self, AuditLog};
 use crate::model::{Capability, Metric, Snapshot, Unavailable};
 use crate::platform;
+use crate::query;
 use crate::sampler::Sampler;
 use crate::settings::Settings;
+use crate::sys::actions::Signal;
 use crate::sys::fake::SCENARIOS;
 use crate::sys::make_source;
 use crate::time::{format_utc, Clock, FakeClock, SystemClock};
@@ -54,6 +56,9 @@ Commands:
   stats [--ledger] [--history N]   system summary, capability list, own sampler path
   why <pid|name>             ancestry and context (the explain engine)
   kill <pid|name> [--force] [--tree] [--all] [--dry-run]
+  suspend <pid> | resume <pid>
+  priority <pid> <level>     nice-like -20..19 (mapped to OS classes)
+  tame <pid> <level> <secs>  time-boxed priority change that restores itself
   audit                      print the capped audit log
   settings [key=value]       view or change manager.cfg (launch_at_login, start_minimized,
                              refresh_ms, cpu_convention)
@@ -257,6 +262,62 @@ fn execute(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
+        "suspend" | "resume" => {
+            let pid: u32 = opts
+                .command
+                .get(1)
+                .ok_or("command needs a pid")?
+                .parse()
+                .map_err(|_| "pid must be a number")?;
+            let signal = if opts.command[0] == "suspend" {
+                Signal::Suspend
+            } else {
+                Signal::Resume
+            };
+            let dir = io::config_dir(opts.config_dir.clone());
+            let mut audit = AuditLog::new(&dir);
+            let clock = FakeClock {
+                wall: snap.taken_at_wall,
+                mono: snap.taken_at_mono,
+            };
+            act::control(&snap, pid, signal, &mut audit, &clock).map_err(|e| e.to_string())?;
+            println!("{} pid {pid}", opts.command[0]);
+            Ok(())
+        }
+        "priority" | "tame" => {
+            let pid: u32 = opts
+                .command
+                .get(1)
+                .ok_or("command needs a pid")?
+                .parse()
+                .map_err(|_| "pid must be a number")?;
+            let level: i32 = opts
+                .command
+                .get(2)
+                .ok_or("command needs a priority level")?
+                .parse()
+                .map_err(|_| "level must be -20..19")?;
+            let dir = io::config_dir(opts.config_dir.clone());
+            let mut audit = AuditLog::new(&dir);
+            let clock = FakeClock {
+                wall: snap.taken_at_wall,
+                mono: snap.taken_at_mono,
+            };
+            if opts.command[0] == "priority" {
+                act::priority(&snap, pid, level, &mut audit, &clock).map_err(|e| e.to_string())?;
+            } else {
+                let seconds: u64 = opts
+                    .command
+                    .get(3)
+                    .ok_or("tame needs a duration in seconds")?
+                    .parse()
+                    .map_err(|_| "duration must be a number")?;
+                act::tame(&snap, pid, level, seconds, &mut audit, &clock)
+                    .map_err(|e| e.to_string())?;
+            }
+            println!("{} set for pid {pid}", opts.command[0]);
+            Ok(())
+        }
         "audit" => {
             let text = AuditLog::new(&io::config_dir(opts.config_dir.clone()))
                 .read()
@@ -284,24 +345,6 @@ fn resolve<'a>(
     }
 }
 
-fn passes_filter(p: &crate::model::ProcessRecord, filter: Option<&str>) -> bool {
-    let Some(filter) = filter else { return true };
-    if let Some(pid) = filter.strip_prefix("pid:") {
-        return p.id.pid.to_string() == pid;
-    }
-    if let Some(user) = filter.strip_prefix("user:") {
-        return matches!(&p.user, Metric::Value(u) if u.to_ascii_lowercase().contains(&user.to_ascii_lowercase()));
-    }
-    let needle = filter.to_ascii_lowercase();
-    p.name.to_ascii_lowercase().contains(&needle)
-        || text_matches(&p.path, &needle)
-        || text_matches(&p.cmdline, &needle)
-}
-
-fn text_matches(value: &Metric<String>, needle: &str) -> bool {
-    matches!(value, Metric::Value(s) if s.to_ascii_lowercase().contains(needle))
-}
-
 fn sort_value(p: &crate::model::ProcessRecord, key: &str) -> f64 {
     match key {
         "cpu" => p.cpu_pct.value().unwrap_or(-1.0) as f64,
@@ -313,11 +356,22 @@ fn sort_value(p: &crate::model::ProcessRecord, key: &str) -> f64 {
 }
 
 fn list(opts: &Options, snap: &Snapshot) -> Result<(), String> {
-    let mut rows: Vec<_> = snap
-        .processes
-        .iter()
-        .filter(|p| passes_filter(p, opts.filter.as_deref()))
-        .collect();
+    let expression = match opts.filter.as_deref() {
+        Some(spec) if spec.starts_with('@') => {
+            let name = &spec[1..];
+            let path = io::config_dir(opts.config_dir.clone()).join("filters.cfg");
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let saved = query::parse_saved_filters(&text)?;
+            Some(
+                saved
+                    .get(name)
+                    .ok_or_else(|| format!("no saved filter '{name}'"))?
+                    .clone(),
+            )
+        }
+        other => other.map(str::to_owned),
+    };
+    let mut rows = query::filter(snap, expression.as_deref().unwrap_or(""));
     if opts.sort == "name" {
         rows.sort_by(|a, b| a.name.cmp(&b.name));
     } else {

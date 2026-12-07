@@ -1,11 +1,13 @@
 //! Control actions with safety rules. Destructive actions are explicit, confirmed by the
 //! caller, logged to the capped audit log, and never inferred from a display name alone.
 
-use crate::io::AuditLog;
+use crate::io::{self, AuditLog};
 use crate::model::{Metric, ProcessId, ProcessRecord, Snapshot};
 use crate::sys::actions::{self, ActionError, Signal};
 use crate::time::Clock;
 use std::fmt;
+use std::thread;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KillOptions {
@@ -131,6 +133,116 @@ pub fn tree_ids(snapshot: &Snapshot, root: ProcessId) -> Vec<ProcessId> {
         }
     }
     out
+}
+
+/// Suspend, resume, terminate or force-kill a single process, with protection rules and an
+/// audit entry. Reversible alternatives are logged so an agent can see what to undo.
+pub fn control<C: Clock>(
+    snapshot: &Snapshot,
+    pid: u32,
+    signal: Signal,
+    audit: &mut AuditLog,
+    clock: &C,
+) -> Result<(), ActError> {
+    let process = snapshot
+        .processes
+        .iter()
+        .find(|p| p.id.pid == pid)
+        .ok_or_else(|| ActError::NotFound(pid.to_string()))?;
+    if is_protected(process) {
+        return Err(ActError::Protected(format!(
+            "{} is protected or critical",
+            process.display_name()
+        )));
+    }
+    actions::signal(pid, signal)?;
+    audit.record(
+        clock.now_wall(),
+        "control",
+        pid,
+        process.id.start,
+        "ok",
+        &format!("{signal:?}"),
+    )?;
+    Ok(())
+}
+
+pub fn priority<C: Clock>(
+    snapshot: &Snapshot,
+    pid: u32,
+    level: i32,
+    audit: &mut AuditLog,
+    clock: &C,
+) -> Result<(), ActError> {
+    let process = snapshot
+        .processes
+        .iter()
+        .find(|p| p.id.pid == pid)
+        .ok_or_else(|| ActError::NotFound(pid.to_string()))?;
+    if is_protected(process) {
+        return Err(ActError::Protected(format!(
+            "{} is protected or critical",
+            process.display_name()
+        )));
+    }
+    actions::set_priority(pid, level)?;
+    audit.record(
+        clock.now_wall(),
+        "priority",
+        pid,
+        process.id.start,
+        "ok",
+        &format!("level {level}"),
+    )?;
+    Ok(())
+}
+
+/// Time-boxed, auto-reverting priority change. The timer lives in a short-lived thread; no
+/// resident helper is installed. A failure to restore is logged as such.
+pub fn tame<C: Clock>(
+    snapshot: &Snapshot,
+    pid: u32,
+    level: i32,
+    seconds: u64,
+    audit: &mut AuditLog,
+    clock: &C,
+) -> Result<(), ActError> {
+    let process = snapshot
+        .find_pid(pid)
+        .ok_or_else(|| ActError::NotFound(pid.to_string()))?;
+    let current = process.priority.value().unwrap_or(0);
+    let start = process.id.start;
+    let dir = io::config_dir(None);
+    let wall = clock.now_wall();
+    priority(snapshot, pid, level, audit, clock)?;
+    audit.record(
+        wall,
+        "tame:start",
+        pid,
+        start,
+        "ok",
+        &format!("level {level} for {seconds}s, was {current}"),
+    )?;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(seconds.min(3600)));
+        let mut log = AuditLog::new(&dir);
+        match actions::set_priority(pid, current) {
+            Ok(()) => {
+                let _ = log.record(wall, "tame:end", pid, start, "ok", "priority restored");
+            }
+            Err(e) => {
+                let _ = log.record(
+                    wall,
+                    "tame:end",
+                    pid,
+                    start,
+                    "failed",
+                    &format!("priority could not be restored: {e}"),
+                );
+            }
+        }
+    });
+    Ok(())
 }
 
 pub fn kill<C: Clock>(
