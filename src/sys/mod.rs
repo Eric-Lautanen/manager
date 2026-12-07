@@ -41,7 +41,7 @@ impl From<std::io::Error> for SourceError {
     }
 }
 
-pub trait Source {
+pub trait Source: Send {
     /// One raw sample. The sampler turns cumulative counters into rates and a `Snapshot`.
     fn sample(&mut self) -> Result<Snapshot, SourceError>;
     fn capabilities(&self) -> BTreeSet<Capability>;

@@ -16,12 +16,36 @@ manager stats --ledger
 manager why <pid>
 manager kill <pid> --dry-run
 manager --source fake:churn --fake-clock 1765123200 list
+manager settings launch_at_login=true
+manager settings start_minimized=true
+manager --render view=processes theme=dark source=fake:steady size=320x180 out.ppm
 ```
 
 `list`, `info`, `stats` and `why` sample twice ~300 ms apart so CPU percentages have a real
 delta. `--source fake:scenario` gives a scripted deterministic machine for tests and screenshots;
 `manager scenarios` lists the scenarios. `--json` and `--csv` are safe for agents and scripts
 (with spreadsheet formula prefixes neutralised).
+
+Keyboard shortcuts (also shown with `F1` in the app):
+
+<!-- keymap:start -->
+| Keys | Action |
+|---|---|
+| `/` | focus the filter box |
+| `arrows` | move the selection |
+| `Space` | pause / resume updates |
+| `Enter / i` | toggle the detail pane |
+| `Delete` | end task (confirmation required) |
+| `Shift+Delete` | force kill (confirmation required) |
+| `]` | next sort column |
+| `Ctrl+1 / Ctrl+2` | processes / performance tab |
+| `Ctrl+T` | light / dark theme |
+| `wheel` | scroll the process list |
+| `F1` | this help |
+| `F5` | refresh now |
+| `Esc` | close an overlay |
+| `Ctrl+Q` | quit |
+<!-- keymap:end -->
 
 No account, no telemetry, no cloud. The process list is live OS state — nothing is stored as a
 task database. Destructive actions are explicit, check protection rules, are recorded in a

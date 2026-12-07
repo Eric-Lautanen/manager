@@ -5,7 +5,9 @@ use crate::act::{self, KillOptions};
 use crate::explain;
 use crate::io::{self, AuditLog};
 use crate::model::{Capability, Metric, Snapshot, Unavailable};
+use crate::platform;
 use crate::sampler::Sampler;
+use crate::settings::Settings;
 use crate::sys::fake::SCENARIOS;
 use crate::sys::make_source;
 use crate::time::{format_utc, Clock, FakeClock, SystemClock};
@@ -53,6 +55,8 @@ Commands:
   why <pid|name>             ancestry and context (the explain engine)
   kill <pid|name> [--force] [--tree] [--all] [--dry-run]
   audit                      print the capped audit log
+  settings [key=value]       view or change manager.cfg (launch_at_login, start_minimized,
+                             refresh_ms, cpu_convention)
   scenarios                  list fake scenarios
   --version | --help
 
@@ -182,6 +186,25 @@ fn execute(args: Vec<String>) -> Result<(), String> {
         "scenarios" => {
             for name in SCENARIOS {
                 println!("{name}");
+            }
+            return Ok(());
+        }
+        "settings" => {
+            let mut settings = Settings::load();
+            if let Some(assignment) = opts.command.get(1) {
+                let launch_changed = assignment.trim_start().starts_with("launch_at_login");
+                let message = settings.set(assignment)?;
+                settings.save().map_err(|e| e.to_string())?;
+                if launch_changed {
+                    platform::set_launch_at_login(settings.launch_at_login)
+                        .map_err(|e| e.to_string())?;
+                }
+                println!("{message}");
+            } else {
+                println!("launch_at_login = {}", settings.launch_at_login);
+                println!("start_minimized = {}", settings.start_minimized);
+                println!("refresh_ms = {}", settings.refresh_ms);
+                println!("cpu_convention = {:?}", settings.cpu_convention);
             }
             return Ok(());
         }

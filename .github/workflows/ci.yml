@@ -49,5 +49,5 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo check --target ${{ matrix.target }}
 
-  # Phase 1 adds --render golden renders and --selftest window smokes here, with per-OS
-  # screenshots uploaded as artifacts. Release packaging and SHA256SUMS land in Phase 5.
+  # Golden renders run in `cargo test` (tests/golden.rs) on every OS. --selftest window smokes,
+  # per-OS screenshot artifacts, packaging and SHA256SUMS land in later phases.

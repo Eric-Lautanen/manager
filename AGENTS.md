@@ -35,6 +35,8 @@ name is **`manager`**.
 - An **append-only audit log capped at ~500 KB** (rotation, readable from the CLI) is a
   suggested default because it is useful for agents. Confirm the exact size in the roadmap.
 - Keep copying reusable code from `tmp/editor` (window, canvas, fonts, title bar, updater).
+- **Launch/start settings** (user, Dec 2026): `manager.cfg` controls `launch_at_login` (per-OS
+  autostart registration) and `start_minimized` (open hidden/tray with a compact window).
 
 ### Ethos (inherited from the original roadmap)
 

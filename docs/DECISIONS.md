@@ -17,6 +17,7 @@ commandments: when we deviate, we say why here.
 | Privileges | No elevation for now; report access-denied honestly | User direction ("beyond scope for now"). Limited-view notice and elevated relaunch stay deferred. |
 | Tray | In-app mini mode in v1; full tray/menu-bar widget remains 💭 | User said a tray is likely; roadmap's mini mode is the std-only substitute and avoids per-desktop FFI risk. |
 | Audit log | Append-only, capped around 500 KB with rotation, readable from the CLI | User direction. Exact cap is a suggested default until Phase 5. |
+| Launch/start settings | `manager.cfg` gets `launch_at_login` (per-OS autostart registration) and `start_minimized` (open hidden/tray with a small window) | User direction, 2026-12-07. No per-process launch actions in v1. |
 | Updater default | On with opt-out, editor-style | User's earlier choice, still applicable. Disclose the GitHub request in the README. |
 | Editor reuse | Copy needed files from `tmp/editor` with upstream commit hash in each header, then delete the clone | User direction. Two independent crates cannot use `#[path]` once the clone is gone. |
 
@@ -35,6 +36,28 @@ commandments: when we deviate, we say why here.
 - **Elevation**: observe unelevated; an explicit "Show all processes (elevate)" action may relaunch
   through the OS, but no privileged helper or setuid service in v1.
 - **GPU/NPU/sensors**: best-effort, hidden or greyed with a reason when unsupported.
+
+## 2026-12-07 — Phase 1 deviations and defaults
+
+- **Editor code reuse:** copied `gfx/*`, `ui/{event,keymap,menu,overlay,scroll,titlebar}`,
+  `layout/{theme,display_list}` and `platform/{mod,windows,linux,macos}` with upstream-commit
+  headers. Fixed editor findings U6 (narrow title bar), U9 (`Canvas` overflow), the stale
+  `crate::mem` hooks, the editor-only file-dialog patterns and the RAM-probe test that
+  redeclared `GetProcessMemoryInfo`.
+- **Keymap:** replaced the editor's section table with `manager`'s actual shortcuts; the README
+  table is generated from `ui::keymap::markdown_table()` and a test refuses drift.
+- **Sampler → UI:** the sampler worker sends immutable snapshots over `std::sync::mpsc`; the UI
+  drains the channel on the platform heartbeat. This avoids per-OS cross-thread event-loop
+  wake-up FFI in the alpha; latency is one heartbeat. Revisit if it feels sluggish.
+- **Stable list:** freeze on pointer hover and explicit `Space` pause are implemented. Freezing
+  while `Ctrl` is held is deferred because the copied event vocabulary has no `KeyUp` event.
+- **Updater:** deferred to Phase 5 with packaging/signing. The alpha is dogfooded by building
+  locally; shipping alpha builds that self-update would need the release pipeline first.
+- **Launch/start settings:** `launch_at_login` uses HKCU Run on Windows and standard autostart
+  files on Linux/macOS; `start_minimized` minimizes once on the first tick. Both live in
+  `manager.cfg` and are editable with `manager settings key=value`.
+- **Golden renders:** `manager --render size=320x180 ... out.ppm` uses the bundled fonts and the
+  fake source. A committed golden PPM is compared byte-for-byte in `cargo test`.
 
 ## Verification notes
 

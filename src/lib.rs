@@ -3,10 +3,17 @@
 //! OS-independent layers independent of argument parsing and windowing.
 
 pub mod act;
+pub mod app;
 pub mod cli;
+pub mod error;
 pub mod explain;
+pub mod gfx;
 pub mod io;
+pub mod layout;
 pub mod model;
+pub mod platform;
 pub mod sampler;
+pub mod settings;
 pub mod sys;
 pub mod time;
+pub mod ui;
