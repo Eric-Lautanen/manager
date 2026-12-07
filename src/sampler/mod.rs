@@ -2,12 +2,16 @@
 //! bounded history and lifecycle rows. Pure with respect to the OS — fully testable with the
 //! fake source.
 
-use crate::model::{Capability, CpuLedger, ExitedRecord, Metric, ProcessId, Snapshot, Unavailable};
+use crate::model::{
+    Capability, CpuLedger, ExitedRecord, HistoryPoint, Metric, ProcessId, Snapshot, Unavailable,
+};
 use crate::sys::{Source, SourceError};
 use crate::time::Clock;
 use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 const HISTORY_CAPACITY: usize = 512;
+const HISTORY_POINTS: usize = 240;
 const EXITED_CAPACITY: usize = 24;
 const EXITED_LIFETIME_SECS: i64 = 10;
 const MAX_CLOCK_SKEW_SECS: f64 = 2.0;
@@ -84,11 +88,13 @@ impl<S: Source, C: Clock> Sampler<S, C> {
     /// Sample once. The first tick has no rates; a clock jump discards this tick's rates rather
     /// than showing a 4 000% spike.
     pub fn tick(&mut self) -> Result<Snapshot, SourceError> {
+        let started = Instant::now();
         let mut snap = self.source.sample()?;
+        snap.own_tick_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         snap.taken_at_wall = self.clock.now_wall();
         snap.taken_at_mono = self.clock.now_mono();
         let Some(prev) = self.previous.clone() else {
-            self.remember(&snap);
+            self.remember(&mut snap);
             return Ok(snap);
         };
 
@@ -98,7 +104,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
         // A sub-second sample has wall delta 0, which is normal and must not discard it.
         if mono <= 0.0 || (wall - mono).abs() > MAX_CLOCK_SKEW_SECS {
             mark_rates_unavailable(&mut snap);
-            self.remember(&snap);
+            self.remember(&mut snap);
             return Ok(snap);
         }
 
@@ -188,11 +194,31 @@ impl<S: Source, C: Clock> Sampler<S, C> {
                 unattributed: Metric::Value((busy - attributed).max(0.0)),
             };
         }
-        self.remember(&snap);
+        self.remember(&mut snap);
         Ok(snap)
     }
 
-    fn remember(&mut self, snap: &Snapshot) {
+    fn remember(&mut self, snap: &mut Snapshot) {
+        let mut points: Vec<HistoryPoint> = self
+            .history
+            .iter()
+            .map(|s| HistoryPoint {
+                cpu: s.system.cpu_total,
+                mem_used: s.system.mem_used,
+                disk_read: s.system.disk_read_bps,
+                net_rx: s.system.net_rx_bps,
+            })
+            .collect();
+        points.push(HistoryPoint {
+            cpu: snap.system.cpu_total,
+            mem_used: snap.system.mem_used,
+            disk_read: snap.system.disk_read_bps,
+            net_rx: snap.system.net_rx_bps,
+        });
+        if points.len() > HISTORY_POINTS {
+            points.drain(..points.len() - HISTORY_POINTS);
+        }
+        snap.history = points;
         self.history.push(snap.clone());
         self.previous = Some(snap.clone());
     }

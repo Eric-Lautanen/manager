@@ -59,6 +59,20 @@ commandments: when we deviate, we say why here.
 - **Golden renders:** `manager --render size=320x180 ... out.ppm` uses the bundled fonts and the
   fake source. A committed golden PPM is compared byte-for-byte in `cargo test`.
 
+## 2026-12-07 — Phase 2 defaults and deferred details
+
+- **Views:** flat, tree and app-rollup are selectable with `t`. Tree links are accepted only when
+  the parent's start time is earlier; cycles and orphans become roots so no process is lost.
+  App grouping is labelled as a heuristic in the UI (`~` marker when no OS family was supplied).
+- **Filter language:** implemented in `query/` (`cpu>`, `mem>`, `pid:`, `user:`, `path:`, text,
+  `and`/`or`/`not`) and reused by the search box and CLI.
+- **History:** bounded 240-point rings of system CPU/memory/disk/network, rendered as quiet bars
+  on the Performance tab. Per-process sparklines are deferred to the Phase 3 detail pane.
+- **Keys:** `keys.cfg` adds aliases for named actions and rejects duplicate keys/unknown actions.
+  It does not remove built-in bindings yet — a fully replaceable dispatcher is a later pass.
+- **About (F2):** reports source, last sampler read cost and capability count. `--diagnose` and a
+  full About screen with per-metric definitions arrive with packaging.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

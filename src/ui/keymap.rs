@@ -103,6 +103,7 @@ pub const SECTIONS: &[Section] = &[
             Binding::prose("Delete", "end task (confirmation required)"),
             Binding::prose("Shift+Delete", "force kill (confirmation required)"),
             Binding::key("]", "next sort column", plain(Key::Char(']'))),
+            Binding::key("t", "cycle flat / tree / apps view", plain(Key::Char('t'))),
         ],
     },
     Section {
@@ -116,13 +117,65 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "App",
         items: &[
+            Binding::prose("Ctrl+K / Ctrl+P", "command palette"),
             Binding::key("F1", "this help", plain(Key::F(1))),
+            Binding::prose("F2", "about: source, capabilities, sampler cost"),
             Binding::key("F5", "refresh now", plain(Key::F(5))),
             Binding::prose("Esc", "close an overlay"),
             Binding::key("Ctrl+Q", "quit", ctrl('q')),
         ],
     },
 ];
+
+/// Actions that `keys.cfg` may bind. Keeping the list here makes a typo a load error rather
+/// than a silent no-op.
+pub const ACTIONS: &[&str] = &[
+    "theme",
+    "palette",
+    "help",
+    "quit",
+    "pause",
+    "next_sort",
+    "view_flat",
+    "view_tree",
+    "view_apps",
+    "refresh",
+];
+
+/// Parse `keys.cfg`: `action = key` lines. A key bound twice is a conflict and fails to load.
+pub fn parse_keys_cfg(
+    text: &str,
+) -> std::result::Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut used = std::collections::BTreeMap::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((action, key)) = line.split_once('=') else {
+            return Err(format!(
+                "keys.cfg line {}: expected action = key",
+                line_no + 1
+            ));
+        };
+        let (action, key) = (action.trim(), key.trim());
+        if !ACTIONS.contains(&action) {
+            return Err(format!(
+                "keys.cfg line {}: unknown action '{action}'",
+                line_no + 1
+            ));
+        }
+        if let Some(previous) = used.insert(key.to_owned(), action.to_owned()) {
+            return Err(format!(
+                "keys.cfg line {}: '{key}' is bound to both '{previous}' and '{action}'",
+                line_no + 1
+            ));
+        }
+        out.insert(action.to_owned(), key.to_owned());
+    }
+    Ok(out)
+}
 
 /// Marker lines around the generated table in `README.md`.
 #[cfg(test)]
@@ -145,6 +198,15 @@ pub fn markdown_table() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_cfg_parses_and_rejects_conflicts() {
+        let cfg = parse_keys_cfg("# bindings\ntheme = Ctrl+T\npalette = Ctrl+K\n").unwrap();
+        assert_eq!(cfg["theme"], "Ctrl+T");
+        assert!(parse_keys_cfg("theme = Ctrl+T\nhelp = Ctrl+T\n").is_err());
+        assert!(parse_keys_cfg("bogus = X\n").is_err());
+        assert!(parse_keys_cfg("no equals sign\n").is_err());
+    }
 
     /// The README table is a paste of [`markdown_table`], between the markers.
     #[test]

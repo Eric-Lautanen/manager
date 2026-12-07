@@ -1,0 +1,300 @@
+//! Pure views over a snapshot: process tree, app rollup and the filter language.
+//! Nothing here touches the OS, so every rule is testable on a scripted machine.
+
+use crate::model::{Metric, ProcessId, ProcessRecord, Snapshot};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Debug)]
+pub struct Node<'a> {
+    pub process: &'a ProcessRecord,
+    pub children: Vec<Node<'a>>,
+    pub depth: usize,
+}
+
+impl<'a> Node<'a> {
+    pub fn subtree_size(&self) -> usize {
+        1 + self.children.iter().map(Node::subtree_size).sum::<usize>()
+    }
+
+    pub fn walk(&self, out: &mut Vec<(&'a ProcessRecord, usize)>) {
+        out.push((self.process, self.depth));
+        for child in &self.children {
+            child.walk(out);
+        }
+    }
+}
+
+/// Build a tree, rejecting a reported parent whose start time is not earlier than the child's.
+/// A recycled PID or a cycle makes the process a root instead of naming a false parent.
+pub fn tree(snapshot: &Snapshot) -> Vec<Node<'_>> {
+    let by_pid: BTreeMap<u32, &ProcessRecord> =
+        snapshot.processes.iter().map(|p| (p.id.pid, p)).collect();
+    // A parent link is only accepted when the parent's start time is earlier. A PID can be
+    // recycled, and a broken link must not make a process disappear from the tree.
+    let valid_parent = |p: &ProcessRecord| -> Option<u32> {
+        p.parent_pid.filter(|pid| {
+            by_pid
+                .get(pid)
+                .is_some_and(|parent| parent.start < p.start && parent.id != p.id)
+        })
+    };
+    let mut children: BTreeMap<u32, Vec<&ProcessRecord>> = BTreeMap::new();
+    for p in &snapshot.processes {
+        if let Some(pid) = valid_parent(p) {
+            children.entry(pid).or_default().push(p);
+        }
+    }
+    fn reaches_root<'a>(
+        mut p: &'a ProcessRecord,
+        by_pid: &BTreeMap<u32, &'a ProcessRecord>,
+    ) -> bool {
+        let mut seen = HashSet::new();
+        loop {
+            let Some(pid) = p.parent_pid else { return true };
+            let Some(parent) = by_pid.get(&pid) else {
+                return true;
+            };
+            // A self-parent is a root marker, not a cycle; check it before the cycle guard.
+            if parent.start >= p.start || parent.id == p.id {
+                return true;
+            }
+            if !seen.insert(pid) {
+                return false; // genuine cycle
+            }
+            p = parent;
+        }
+    }
+    fn build<'a>(
+        p: &'a ProcessRecord,
+        children: &BTreeMap<u32, Vec<&'a ProcessRecord>>,
+        depth: usize,
+        seen: &mut HashSet<ProcessId>,
+    ) -> Node<'a> {
+        let mut kids = Vec::new();
+        if let Some(list) = children.get(&p.id.pid) {
+            for child in list {
+                if child.id != p.id && seen.insert(child.id) {
+                    kids.push(build(child, children, depth + 1, seen));
+                }
+            }
+        }
+        Node {
+            process: p,
+            children: kids,
+            depth,
+        }
+    }
+    let mut roots: Vec<&ProcessRecord> = snapshot
+        .processes
+        .iter()
+        .filter(|p| valid_parent(p).is_none() || !reaches_root(p, &by_pid))
+        .collect();
+    roots.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen: HashSet<ProcessId> = roots.iter().map(|p| p.id).collect();
+    roots
+        .into_iter()
+        .map(|p| build(p, &children, 0, &mut seen))
+        .collect()
+}
+
+#[derive(Debug)]
+pub struct AppGroup<'a> {
+    pub name: String,
+    pub members: Vec<&'a ProcessRecord>,
+    pub memory: u64,
+    pub heuristic: bool,
+}
+
+/// Group helper processes into one row. This is explicitly a heuristic: the result is labelled
+/// as such in the UI and never used for a safety decision.
+pub fn app_groups(snapshot: &Snapshot) -> Vec<AppGroup<'_>> {
+    let mut groups: BTreeMap<String, Vec<&ProcessRecord>> = BTreeMap::new();
+    for p in &snapshot.processes {
+        let key = p
+            .app_family
+            .clone()
+            .or_else(|| {
+                let name = p.name.to_ascii_lowercase();
+                let stem = name.split(['-', '_', '.']).next().unwrap_or(&name);
+                if stem.len() >= 3 {
+                    Some(stem.to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| p.name.clone());
+        groups.entry(key).or_default().push(p);
+    }
+    groups
+        .into_iter()
+        .map(|(name, members)| {
+            let memory = members.iter().filter_map(|p| p.mem.value()).sum();
+            let heuristic = members.iter().all(|p| p.app_family.is_none());
+            AppGroup {
+                name,
+                members,
+                memory,
+                heuristic,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Gt,
+    Lt,
+    Eq,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Term<'a> {
+    Cpu(f32, Op),
+    Memory(u64, Op),
+    Pid(u32),
+    User(&'a str),
+    Path(&'a str),
+    Text(&'a str),
+    Not(Box<Term<'a>>),
+    And(Box<Term<'a>>, Box<Term<'a>>),
+    Or(Box<Term<'a>>, Box<Term<'a>>),
+}
+
+fn parse_size(text: &str) -> Option<u64> {
+    let (digits, scale) = match text.as_bytes().last()? {
+        b'g' | b'G' => (&text[..text.len() - 1], 1024 * 1024 * 1024),
+        b'm' | b'M' => (&text[..text.len() - 1], 1024 * 1024),
+        b'k' | b'K' => (&text[..text.len() - 1], 1024),
+        _ => (text, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+fn parse_term(raw: &str) -> Term<'_> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix("not ") {
+        return Term::Not(Box::new(parse_term(rest)));
+    }
+    if let Some((a, b)) = raw.split_once(" or ") {
+        return Term::Or(Box::new(parse_term(a)), Box::new(parse_term(b)));
+    }
+    if let Some((a, b)) = raw.split_once(" and ") {
+        return Term::And(Box::new(parse_term(a)), Box::new(parse_term(b)));
+    }
+    for (prefix, op) in [("cpu>", Op::Gt), ("cpu<", Op::Lt), ("cpu=", Op::Eq)] {
+        if let Some(v) = raw.strip_prefix(prefix) {
+            return Term::Cpu(v.parse().unwrap_or(0.0), op);
+        }
+    }
+    for (prefix, op) in [("mem>", Op::Gt), ("mem<", Op::Lt), ("mem=", Op::Eq)] {
+        if let Some(v) = raw.strip_prefix(prefix) {
+            return Term::Memory(parse_size(v).unwrap_or(0), op);
+        }
+    }
+    if let Some(v) = raw.strip_prefix("pid:") {
+        return Term::Pid(v.parse().unwrap_or(0));
+    }
+    if let Some(v) = raw.strip_prefix("user:") {
+        return Term::User(v);
+    }
+    if let Some(v) = raw.strip_prefix("path:") {
+        return Term::Path(v);
+    }
+    Term::Text(raw)
+}
+
+fn compare<T: PartialOrd>(a: T, b: T, op: Op) -> bool {
+    match op {
+        Op::Gt => a > b,
+        Op::Lt => a < b,
+        Op::Eq => a == b,
+    }
+}
+
+fn matches(term: &Term<'_>, p: &ProcessRecord) -> bool {
+    match term {
+        Term::Cpu(n, op) => p.cpu_pct.value().is_some_and(|v| compare(v, *n, *op)),
+        Term::Memory(n, op) => p.mem.value().is_some_and(|v| compare(v, *n, *op)),
+        Term::Pid(pid) => p.id.pid == *pid,
+        Term::User(u) => matches!(&p.user, Metric::Value(v) if v.eq_ignore_ascii_case(u)),
+        Term::Path(x) => {
+            matches!(&p.path, Metric::Value(v) if v.to_ascii_lowercase().contains(&x.to_ascii_lowercase()))
+        }
+        Term::Text(t) => {
+            let needle = t.to_ascii_lowercase();
+            p.name.to_ascii_lowercase().contains(&needle)
+                || matches!(&p.cmdline, Metric::Value(v) if v.to_ascii_lowercase().contains(&needle))
+        }
+        Term::Not(t) => !matches(t, p),
+        Term::And(a, b) => matches(a, p) && matches(b, p),
+        Term::Or(a, b) => matches(a, p) || matches(b, p),
+    }
+}
+
+pub fn filter<'a>(snapshot: &'a Snapshot, expression: &str) -> Vec<&'a ProcessRecord> {
+    if expression.trim().is_empty() {
+        return snapshot.processes.iter().collect();
+    }
+    let term = parse_term(expression);
+    snapshot
+        .processes
+        .iter()
+        .filter(|p| matches(&term, p))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Snapshot;
+    use crate::sys::make_source;
+    use crate::time::{Clock, FakeClock};
+
+    fn snapshot() -> Snapshot {
+        let mut source = make_source("fake:steady").unwrap();
+        source.sample().unwrap()
+    }
+
+    #[test]
+    fn tree_rejects_recycled_parents_and_keeps_everyone() {
+        let s = snapshot();
+        let tree = tree(&s);
+        let mut flat = Vec::new();
+        for n in &tree {
+            n.walk(&mut flat);
+        }
+        assert_eq!(flat.len(), s.processes.len());
+        assert_eq!(
+            flat.iter()
+                .find(|(p, _)| p.name == "browser-helper")
+                .unwrap()
+                .1,
+            2
+        );
+    }
+
+    #[test]
+    fn app_groups_are_labelled_as_heuristics() {
+        let s = snapshot();
+        let groups = app_groups(&s);
+        assert!(groups
+            .iter()
+            .any(|g| g.name == "browser" && g.members.len() == 2));
+        assert!(groups.iter().all(|g| !g.heuristic)); // fake source supplies app families
+    }
+
+    #[test]
+    fn filter_language_handles_comparisons_and_booleans() {
+        let mut s = snapshot();
+        for p in &mut s.processes {
+            p.cpu_pct = Metric::Value(if p.name == "browser" { 60.0 } else { 1.0 });
+        }
+        assert_eq!(filter(&s, "cpu>50").len(), 1);
+        assert_eq!(filter(&s, "cpu>50 and user:user").len(), 1);
+        assert_eq!(filter(&s, "not cpu>50").len(), 3);
+        assert_eq!(filter(&s, "mem>400m").len(), 1);
+        assert_eq!(filter(&s, "pid:100").len(), 1);
+        assert_eq!(filter(&s, "browser").len(), 2);
+        let _ = FakeClock { wall: 0, mono: 0 }.now_wall();
+    }
+}

@@ -330,6 +330,14 @@ pub struct CpuLedger {
     pub unattributed: Metric<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistoryPoint {
+    pub cpu: Metric<f32>,
+    pub mem_used: Metric<u64>,
+    pub disk_read: Metric<f64>,
+    pub net_rx: Metric<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub taken_at_wall: i64,
@@ -340,6 +348,9 @@ pub struct Snapshot {
     pub churn: u64,
     pub capabilities: BTreeSet<Capability>,
     pub ledger: CpuLedger,
+    pub history: Vec<HistoryPoint>,
+    /// Wall time spent in the sampler's last OS read, in microseconds.
+    pub own_tick_us: u64,
 }
 
 impl Snapshot {
@@ -357,6 +368,8 @@ impl Snapshot {
                 attributed: Metric::Unavailable(Unavailable::NotYetSampled),
                 unattributed: Metric::Unavailable(Unavailable::NotYetSampled),
             },
+            history: Vec::new(),
+            own_tick_us: 0,
         }
     }
 

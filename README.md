@@ -4,6 +4,10 @@ A small, native, dependency-free system monitor and process manager. **Every pro
 resource, one calm window, the same on Windows, macOS and Linux.** It tells you what each number
 means, and it is never the thing slowing your machine down.
 
+The window has flat, tree and app-group process views, a live summary strip, bounded history
+graphs, a filter/query box, a command palette (`Ctrl+K`), keyboard controls and a calm dark/light
+theme. Destructive actions always confirm first and are recorded in a capped audit log.
+
 Status: Phase 0 (foundations). The CLI works today; the custom-rendered GUI arrives in Phase 1.
 See [ROADMAP.md](ROADMAP.md), [docs/METRICS.md](docs/METRICS.md) for metric definitions and
 [docs/FORMAT.md](docs/FORMAT.md) for file formats.
@@ -38,10 +42,13 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `Delete` | end task (confirmation required) |
 | `Shift+Delete` | force kill (confirmation required) |
 | `]` | next sort column |
+| `t` | cycle flat / tree / apps view |
 | `Ctrl+1 / Ctrl+2` | processes / performance tab |
 | `Ctrl+T` | light / dark theme |
 | `wheel` | scroll the process list |
+| `Ctrl+K / Ctrl+P` | command palette |
 | `F1` | this help |
+| `F2` | about: source, capabilities, sampler cost |
 | `F5` | refresh now |
 | `Esc` | close an overlay |
 | `Ctrl+Q` | quit |

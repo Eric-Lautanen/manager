@@ -526,18 +526,18 @@ fn stats(
             .ok_or("--history needs N")?
             .parse()
             .map_err(|_| "bad --history")?;
-        let samples: Vec<f32> = snap
-            .processes
-            .iter()
-            .take(1)
-            .filter_map(|p| p.cpu_pct.value())
-            .collect();
-        let _ = samples;
-        let _ = n;
-        println!(
-            "history rings are sampled on the sampler thread; this snapshot carries {} exited rows",
-            snap.exited.len()
-        );
+        let recent: Vec<_> = snap.history.iter().rev().take(n.max(1)).collect();
+        let values: Vec<f32> = recent.iter().filter_map(|p| p.cpu.value()).collect();
+        if values.is_empty() {
+            println!("history: no samples yet");
+        } else {
+            let avg = values.iter().sum::<f32>() / values.len() as f32;
+            let max = values.iter().cloned().fold(f32::MIN, f32::max);
+            println!(
+                "history: {} samples, avg CPU {avg:.1}%, peak {max:.1}%",
+                values.len()
+            );
+        }
     }
     Ok(())
 }

@@ -12,6 +12,7 @@ pub mod io;
 pub mod layout;
 pub mod model;
 pub mod platform;
+pub mod query;
 pub mod sampler;
 pub mod settings;
 pub mod sys;

@@ -132,6 +132,7 @@ impl Source for FakeSource {
         ];
         processes[1].parent_pid = Some(1);
         processes[2].parent_pid = Some(100);
+        processes[2].app_family = Some("browser".into());
         processes[3].parent_pid = Some(1);
 
         if self.scenario == "hung" {

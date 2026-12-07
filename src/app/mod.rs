@@ -11,11 +11,13 @@ use crate::io::{self, AuditLog};
 use crate::layout::theme::Theme;
 use crate::model::{Capability, Metric, ProcessId, ProcessRecord, Snapshot, Unavailable};
 use crate::platform::{self, Handler, Host};
+use crate::query;
 use crate::sampler::Sampler;
 use crate::settings::{CpuConvention, Settings};
 use crate::sys::make_source;
 use crate::time::{Clock, FakeClock, SystemClock};
 use crate::ui::event::{Event, Key, Modifiers, MouseButton, WindowGeometry};
+use crate::ui::keymap;
 use crate::ui::titlebar::{self, TitleHit};
 use std::cell::Cell;
 use std::fs;
@@ -31,6 +33,33 @@ const ROW_Y: f32 = 146.0;
 const SUMMARY_H: f32 = 78.0;
 const MIN_WIDTH: f32 = 640.0;
 
+fn key_label(key: Key, mods: Modifiers) -> String {
+    let base = match key {
+        Key::Char(c) => c.to_string(),
+        Key::Enter => "Enter".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Tab => "Tab".into(),
+        Key::Escape => "Esc".into(),
+        Key::Left => "Left".into(),
+        Key::Right => "Right".into(),
+        Key::Up => "Up".into(),
+        Key::Down => "Down".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::F(n) => format!("F{n}"),
+    };
+    if mods.ctrl {
+        format!("Ctrl+{base}")
+    } else if mods.alt {
+        format!("Alt+{base}")
+    } else {
+        base
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Processes,
@@ -44,6 +73,37 @@ impl Tab {
             Self::Performance => "Performance",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Flat,
+    Tree,
+    Apps,
+}
+
+impl ViewMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Flat => Self::Tree,
+            Self::Tree => Self::Apps,
+            Self::Apps => Self::Flat,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Tree => "tree",
+            Self::Apps => "apps",
+        }
+    }
+}
+
+struct RowView<'a> {
+    process: &'a ProcessRecord,
+    label: String,
+    memory: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +130,35 @@ struct PendingKill {
     id: ProcessId,
     force: bool,
 }
+
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    Theme,
+    Flat,
+    Tree,
+    Apps,
+    Processes,
+    Performance,
+    Refresh,
+    Pause,
+    Help,
+    NextSort,
+    Quit,
+}
+
+const PALETTE: &[(&str, PaletteAction)] = &[
+    ("toggle theme", PaletteAction::Theme),
+    ("flat process list", PaletteAction::Flat),
+    ("tree process list", PaletteAction::Tree),
+    ("group processes by app", PaletteAction::Apps),
+    ("processes tab", PaletteAction::Processes),
+    ("performance tab", PaletteAction::Performance),
+    ("refresh now", PaletteAction::Refresh),
+    ("pause / resume updates", PaletteAction::Pause),
+    ("next sort column", PaletteAction::NextSort),
+    ("help", PaletteAction::Help),
+    ("quit", PaletteAction::Quit),
+];
 
 #[derive(Clone, Debug, Default)]
 struct Session {
@@ -135,6 +224,7 @@ pub struct App {
     capabilities: Vec<Capability>,
     tab: Tab,
     sort: SortKey,
+    view_mode: ViewMode,
     selection: Option<ProcessId>,
     search: String,
     search_focus: bool,
@@ -148,6 +238,12 @@ pub struct App {
     pending: Option<PendingKill>,
     show_help: bool,
     show_detail: bool,
+    show_about: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_index: usize,
+    overrides: std::collections::BTreeMap<String, String>,
+    source_name: String,
     session: Session,
     start_minimized: bool,
     minimized_once: bool,
@@ -161,8 +257,13 @@ impl App {
         snapshot: Snapshot,
         capabilities: Vec<Capability>,
         receiver: Receiver<Snapshot>,
+        source_name: String,
     ) -> Self {
         let dark = platform::system_prefers_dark();
+        let overrides = fs::read_to_string(io::config_dir(None).join("keys.cfg"))
+            .ok()
+            .and_then(|text| keymap::parse_keys_cfg(&text).ok())
+            .unwrap_or_default();
         let settings = Settings::load();
         let session = load_session();
         let tab = if session.tab == 1 {
@@ -184,6 +285,7 @@ impl App {
             capabilities,
             tab,
             sort,
+            view_mode: ViewMode::Flat,
             selection: None,
             search: String::new(),
             search_focus: false,
@@ -197,6 +299,12 @@ impl App {
             pending: None,
             show_help: false,
             show_detail: false,
+            show_about: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            overrides,
+            source_name,
             session,
             start_minimized: settings.start_minimized,
             minimized_once: false,
@@ -210,34 +318,93 @@ impl App {
         self.refresh.clone()
     }
 
-    fn rows(&self) -> Vec<&ProcessRecord> {
-        let needle = self.search.to_ascii_lowercase();
-        let mut rows: Vec<&ProcessRecord> = self
-            .snapshot
-            .processes
-            .iter()
-            .filter(|p| {
-                if needle.is_empty() {
-                    return true;
+    fn rows(&self) -> Vec<RowView<'_>> {
+        let filtered = query::filter(&self.snapshot, &self.search);
+        let ids: std::collections::HashSet<ProcessId> = filtered.iter().map(|p| p.id).collect();
+        let mut rows = Vec::new();
+        match self.view_mode {
+            ViewMode::Flat => {
+                let mut processes = filtered;
+                self.sort_processes(&mut processes);
+                for p in processes {
+                    rows.push(RowView {
+                        process: p,
+                        label: p.display_name(),
+                        memory: p.mem.value().unwrap_or(0),
+                    });
                 }
-                p.name.to_ascii_lowercase().contains(&needle)
-                    || p.display_name().to_ascii_lowercase().contains(&needle)
-                    || matches!(&p.cmdline, Metric::Value(c) if c.to_ascii_lowercase().contains(&needle))
-                    || matches!(&p.path, Metric::Value(c) if c.to_ascii_lowercase().contains(&needle))
-            })
-            .collect();
+            }
+            ViewMode::Tree => {
+                for root in query::tree(&self.snapshot) {
+                    self.walk_tree(&root, &ids, &mut rows);
+                }
+            }
+            ViewMode::Apps => {
+                let mut groups: Vec<_> = query::app_groups(&self.snapshot)
+                    .into_iter()
+                    .filter(|g| g.members.iter().any(|p| ids.contains(&p.id)))
+                    .collect();
+                groups.sort_by(|a, b| match self.sort {
+                    SortKey::Cpu => b.members[0]
+                        .cpu_pct
+                        .value()
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.members[0].cpu_pct.value().unwrap_or(-1.0)),
+                    SortKey::Memory => b.memory.cmp(&a.memory),
+                    SortKey::Name => a.name.cmp(&b.name),
+                    SortKey::Pid => a.members[0].id.pid.cmp(&b.members[0].id.pid),
+                });
+                for group in groups {
+                    let mark = if group.heuristic { " ~" } else { "" };
+                    rows.push(RowView {
+                        process: group.members[0],
+                        label: format!(
+                            "{}{} ({} processes)",
+                            group.name,
+                            mark,
+                            group.members.len()
+                        ),
+                        memory: group.memory,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    fn sort_processes(&self, processes: &mut [&ProcessRecord]) {
         match self.sort {
-            SortKey::Cpu => rows.sort_by(|a, b| {
+            SortKey::Cpu => processes.sort_by(|a, b| {
                 b.cpu_pct
                     .value()
                     .unwrap_or(-1.0)
                     .total_cmp(&a.cpu_pct.value().unwrap_or(-1.0))
             }),
-            SortKey::Memory => rows.sort_by_key(|p| std::cmp::Reverse(p.mem.value().unwrap_or(0))),
-            SortKey::Name => rows.sort_by_key(|p| p.name.clone()),
-            SortKey::Pid => rows.sort_by_key(|p| p.id.pid),
+            SortKey::Memory => {
+                processes.sort_by_key(|p| std::cmp::Reverse(p.mem.value().unwrap_or(0)))
+            }
+            SortKey::Name => processes.sort_by_key(|p| p.name.clone()),
+            SortKey::Pid => processes.sort_by_key(|p| p.id.pid),
         }
-        rows
+    }
+
+    fn walk_tree<'a>(
+        &self,
+        node: &query::Node<'a>,
+        ids: &std::collections::HashSet<ProcessId>,
+        rows: &mut Vec<RowView<'a>>,
+    ) {
+        if ids.contains(&node.process.id) {
+            let indent = "  ".repeat(node.depth);
+            rows.push(RowView {
+                process: node.process,
+                label: format!("{indent}{}", node.process.display_name()),
+                memory: node.process.mem.value().unwrap_or(0),
+            });
+        }
+        for child in &node.children {
+            self.walk_tree(child, ids, rows);
+        }
     }
 
     fn move_selection(&mut self, delta: i32) {
@@ -247,10 +414,10 @@ impl App {
         }
         let current = self
             .selection
-            .and_then(|id| rows.iter().position(|p| p.id == id))
+            .and_then(|id| rows.iter().position(|r| r.process.id == id))
             .unwrap_or(0);
         let next = (current as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize;
-        self.selection = Some(rows[next].id);
+        self.selection = Some(rows[next].process.id);
         let top = (self.scroll / ROW_H) as i32;
         if next as i32 <= top {
             self.scroll = (next as f32 * ROW_H).max(0.0);
@@ -326,7 +493,104 @@ impl App {
         });
     }
 
+    fn palette_matches(&self) -> Vec<usize> {
+        let needle = self.palette_query.to_ascii_lowercase();
+        PALETTE
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name.contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn override_action(&self, label: &str) -> Option<&str> {
+        self.overrides
+            .iter()
+            .find(|(_, key)| *key == label)
+            .map(|(action, _)| action.as_str())
+    }
+
+    fn run_palette(&mut self, host: &mut dyn Host) {
+        let Some(index) = self.palette_matches().get(self.palette_index).copied() else {
+            return;
+        };
+        match PALETTE[index].1 {
+            PaletteAction::Theme => {
+                self.theme_auto = false;
+                self.theme = if self.theme.bg == Theme::dark().bg {
+                    Theme::light()
+                } else {
+                    Theme::dark()
+                };
+            }
+            PaletteAction::Flat => self.view_mode = ViewMode::Flat,
+            PaletteAction::Tree => self.view_mode = ViewMode::Tree,
+            PaletteAction::Apps => self.view_mode = ViewMode::Apps,
+            PaletteAction::Processes => self.set_tab(Tab::Processes),
+            PaletteAction::Performance => self.set_tab(Tab::Performance),
+            PaletteAction::Refresh => self
+                .refresh
+                .store(true, std::sync::atomic::Ordering::Relaxed),
+            PaletteAction::Pause => self.paused = !self.paused,
+            PaletteAction::Help => self.show_help = !self.show_help,
+            PaletteAction::NextSort => self.sort = self.sort.next(),
+            PaletteAction::Quit => host.quit(),
+        }
+    }
+
     fn on_key(&mut self, key: Key, mods: Modifiers, host: &mut dyn Host) {
+        if self.palette_open {
+            match key {
+                Key::Escape => {
+                    self.palette_open = false;
+                    self.palette_query.clear();
+                }
+                Key::Up => self.palette_index = self.palette_index.saturating_sub(1),
+                Key::Down => {
+                    let n = self.palette_matches().len();
+                    if n > 0 {
+                        self.palette_index = (self.palette_index + 1).min(n - 1);
+                    }
+                }
+                Key::Backspace => {
+                    self.palette_query.pop();
+                    self.palette_index = 0;
+                }
+                Key::Enter => {
+                    self.run_palette(host);
+                    self.palette_open = false;
+                    self.palette_query.clear();
+                }
+                _ => {}
+            }
+            return;
+        }
+        let label = key_label(key, mods);
+        if let Some(action) = self.override_action(&label) {
+            match action {
+                "theme" => {
+                    self.theme_auto = false;
+                    self.theme = if self.theme.bg == Theme::dark().bg {
+                        Theme::light()
+                    } else {
+                        Theme::dark()
+                    };
+                }
+                "palette" => self.palette_open = true,
+                "help" => self.show_help = !self.show_help,
+                "quit" => host.quit(),
+                "pause" => self.paused = !self.paused,
+                "next_sort" => self.sort = self.sort.next(),
+                "view_flat" => self.view_mode = ViewMode::Flat,
+                "view_tree" => self.view_mode = ViewMode::Tree,
+                "view_apps" => self.view_mode = ViewMode::Apps,
+                "refresh" => self
+                    .refresh
+                    .store(true, std::sync::atomic::Ordering::Relaxed),
+                _ => {}
+            }
+            return;
+        }
         if self.pending.is_some() {
             match key {
                 Key::Char('y') | Key::Char('Y') | Key::Enter => self.apply_confirmation(true),
@@ -347,6 +611,7 @@ impl App {
             return;
         }
         match key {
+            Key::Char('k') | Key::Char('p') if mods.ctrl => self.palette_open = true,
             Key::Char('/') | Key::Char('f') if mods.ctrl => self.search_focus = true,
             Key::Char('/') => self.search_focus = true,
             Key::Up => self.move_selection(-1),
@@ -363,6 +628,7 @@ impl App {
             Key::Char('1') if mods.ctrl => self.set_tab(Tab::Processes),
             Key::Char('2') if mods.ctrl => self.set_tab(Tab::Performance),
             Key::Char(']') => self.sort = self.sort.next(),
+            Key::Char('t') => self.view_mode = self.view_mode.next(),
             Key::Char('i') | Key::Enter => self.show_detail = !self.show_detail,
             Key::Delete => {
                 if let Some(id) = self.selection {
@@ -377,6 +643,7 @@ impl App {
                 self.show_detail = false;
             }
             Key::F(1) => self.show_help = !self.show_help,
+            Key::F(2) => self.show_about = !self.show_about,
             Key::Char('q') if mods.ctrl => host.quit(),
             Key::F(5) => self
                 .refresh
@@ -493,7 +760,8 @@ impl App {
             style: FontStyle::Regular,
             color: self.theme.fg,
         };
-        for (i, p) in rows.iter().skip(first).take(visible).enumerate() {
+        for (i, row) in rows.iter().skip(first).take(visible).enumerate() {
+            let p = row.process;
             let y = top + (first + i) as f32 * ROW_H * self.scale;
             if self.selection == Some(p.id) {
                 canvas.fill_rect(
@@ -503,10 +771,10 @@ impl App {
             }
             let cols = [
                 p.id.pid.to_string(),
-                truncate(&p.display_name(), 32),
+                truncate(&row.label, 32),
                 p.state.as_str().to_owned(),
                 format_metric(p.cpu_pct, 1),
-                format_bytes(p.mem),
+                format_bytes(Metric::Value(row.memory)),
                 format_metric(p.threads, 0),
                 format_metric(p.cpu_time, 1),
                 format_duration(p.age_secs),
@@ -560,9 +828,10 @@ impl App {
             },
         );
         let status = format!(
-            "{} processes · {} | {} | {}{}",
+            "{} processes · {} | {} | {} | {}{}",
             self.snapshot.processes.len(),
             format_metric(self.snapshot.system.cpu_total, 1),
+            self.view_mode.name(),
             match self.sort {
                 SortKey::Cpu => "cpu",
                 SortKey::Memory => "mem",
@@ -586,6 +855,84 @@ impl App {
     }
 
     fn paint_overlay(&self, canvas: &mut Canvas) {
+        if self.palette_open {
+            let w = 420.0 * self.scale;
+            let matches = self.palette_matches();
+            let shown = matches.len().min(9);
+            let h = (60.0 + shown as f32 * 22.0) * self.scale;
+            let x = (self.width - w) / 2.0;
+            let y = (self.height - h) / 2.0;
+            canvas.fill_rect(Rect::new(x, y, w, h), self.theme.bg);
+            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
+            canvas.draw_text(
+                &self.fonts,
+                &format!("command: {}▌", self.palette_query),
+                x + 12.0 * self.scale,
+                y + 26.0 * self.scale,
+                TextSpec {
+                    size: 13.0 * self.scale,
+                    style: FontStyle::Regular,
+                    color: self.theme.fg,
+                },
+            );
+            for (row, index) in matches.iter().take(9).enumerate() {
+                let selected = row == self.palette_index;
+                if selected {
+                    canvas.fill_rect(
+                        Rect::new(
+                            x + 4.0 * self.scale,
+                            y + (40.0 + row as f32 * 22.0) * self.scale,
+                            w - 8.0 * self.scale,
+                            20.0 * self.scale,
+                        ),
+                        self.theme.sel,
+                    );
+                }
+                canvas.draw_text(
+                    &self.fonts,
+                    PALETTE[*index].0,
+                    x + 12.0 * self.scale,
+                    y + (55.0 + row as f32 * 22.0) * self.scale,
+                    TextSpec {
+                        size: 12.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.fg,
+                    },
+                );
+            }
+            return;
+        }
+        if self.show_about {
+            let w = 460.0 * self.scale;
+            let h = 190.0 * self.scale;
+            let x = (self.width - w) / 2.0;
+            let y = (self.height - h) / 2.0;
+            canvas.fill_rect(Rect::new(x, y, w, h), self.theme.bg);
+            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
+            let lines = [
+                format!("manager {}", env!("CARGO_PKG_VERSION")),
+                format!("source: {}", self.source_name),
+                format!("last sampler read: {} µs", self.snapshot.own_tick_us),
+                format!("capabilities: {}", self.capabilities.len()),
+                "every number is defined in docs/METRICS.md".to_owned(),
+                "no dependencies · no telemetry · MIT".to_owned(),
+                "F2 to close".to_owned(),
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                canvas.draw_text(
+                    &self.fonts,
+                    line,
+                    x + 16.0 * self.scale,
+                    y + (28.0 + i as f32 * 22.0) * self.scale,
+                    TextSpec {
+                        size: 12.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.fg,
+                    },
+                );
+            }
+            return;
+        }
         if let Some(pending) = &self.pending {
             let w = 420.0 * self.scale;
             let h = 120.0 * self.scale;
@@ -696,7 +1043,14 @@ impl Handler for App {
             }
             Event::KeyDown { key, mods } => self.on_key(key, mods, host),
             Event::Text(text) => {
-                if self.search_focus {
+                if self.palette_open {
+                    for c in text.chars() {
+                        if !c.is_control() {
+                            self.palette_query.push(c);
+                        }
+                    }
+                    self.palette_index = 0;
+                } else if self.search_focus {
                     for c in text.chars() {
                         if !c.is_control() {
                             self.search.push(c);
@@ -725,8 +1079,8 @@ impl Handler for App {
                     let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
                     let first = (self.scroll / (ROW_H * self.scale)) as usize;
                     let rows = self.rows();
-                    if let Some(p) = rows.get(first + row) {
-                        self.selection = Some(p.id);
+                    if let Some(r) = rows.get(first + row) {
+                        self.selection = Some(r.process.id);
                     }
                 }
             }
@@ -907,6 +1261,71 @@ impl App {
             );
             y += 24.0 * self.scale;
         }
+        y += 8.0 * self.scale;
+        let cpu: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|p| p.cpu.value())
+            .collect();
+        let mem: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|p| p.mem_used.value().map(|v| v as f64))
+            .map(|v| v as f32)
+            .collect();
+        let disk: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|p| p.disk_read.value().map(|v| v as f32))
+            .collect();
+        let net: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|p| p.net_rx.value().map(|v| v as f32))
+            .collect();
+        let graph_w = (self.width - x - 32.0 * self.scale).max(80.0);
+        for (label, values) in [
+            ("CPU", &cpu),
+            ("MEMORY", &mem),
+            ("DISK", &disk),
+            ("NETWORK", &net),
+        ] {
+            canvas.draw_text(
+                &self.fonts,
+                label,
+                x,
+                y,
+                TextSpec {
+                    size: 11.0 * self.scale,
+                    style: FontStyle::Bold,
+                    color: self.theme.muted,
+                },
+            );
+            y += 14.0 * self.scale;
+            self.sparkline(canvas, values, x, y, graph_w, 26.0 * self.scale);
+            y += 40.0 * self.scale;
+        }
+    }
+
+    fn sparkline(&self, canvas: &mut Canvas, values: &[f32], x: f32, y: f32, w: f32, h: f32) {
+        if values.len() < 2 {
+            return;
+        }
+        let min = values.iter().copied().fold(f32::MAX, f32::min);
+        let max = values.iter().copied().fold(f32::MIN, f32::max);
+        let range = (max - min).max(1e-6);
+        let bar = (w / values.len() as f32).max(1.0);
+        for (i, value) in values.iter().enumerate() {
+            let height = ((*value - min) / range * h).max(1.0);
+            canvas.fill_rect(
+                Rect::new(x + i as f32 * bar, y + h - height, bar, height),
+                self.theme.accent,
+            );
+        }
     }
 }
 
@@ -967,13 +1386,14 @@ fn truncate(s: &str, max: usize) -> String {
 /// Spawn the sampler worker and open the real window.
 pub fn run_gui() -> ! {
     let source = make_source("real").expect("real source must be available");
+    let source_name = source.name();
     let mut sampler = Sampler::new(source, SystemClock);
     let first = sampler.tick().expect("first sample");
     let capabilities = sampler.capabilities();
     let (tx, rx) = mpsc::channel::<Snapshot>();
     let _: Sender<Snapshot> = tx;
     let interval = Settings::load().refresh_ms.max(100);
-    let app = App::new(first, capabilities, rx);
+    let app = App::new(first, capabilities, rx, source_name);
     let flag = app.refresh_flag();
     thread::spawn(move || loop {
         if flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -1049,7 +1469,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let first = rx
         .recv()
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
-    let mut app = App::new(first, capabilities, rx);
+    let mut app = App::new(first, capabilities, rx, source_name);
     if theme == "light" {
         app.theme = Theme::light();
         app.theme_auto = false;
