@@ -3,6 +3,7 @@
 //! OS-independent layers independent of argument parsing and windowing.
 
 pub mod act;
+pub mod alert;
 pub mod app;
 pub mod cli;
 pub mod error;

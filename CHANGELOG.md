@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.1.0 — foundations through Phase 4 (work in progress)
+
+- std-only native process/system manager crate with no dependencies.
+- Sampler with PID+start-time identity, delta math, CPU ledger, lifecycle tracking and bounded history.
+- Pure OS parsers, a scripted fake machine and golden headless renders.
+- CLI: `list`, `info`, `stats`, `why`, `slow`, `kill`, `suspend`, `resume`, `priority`, `tame`,
+  `audit`, `settings`, `alerts`, `export`, `snapshot`, `--diagnose`, `--render`.
+- Custom-rendered window with flat/tree/app views, search/query, command palette, summary strip,
+  history graphs, dark/light themes, session restore and confirmations for destructive actions.
+- Per-user launch-at-login and start-minimized settings.
+- Versioned redacted snapshot files and CSV/JSON/Markdown/tree exports.
+- Live sanity, golden render, policy and cross-target checks in CI.

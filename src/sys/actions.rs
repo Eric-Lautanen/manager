@@ -1,4 +1,6 @@
 //! Process control primitives. All `unsafe` FFI is confined to this file and explained.
+// SAFETY: each block below calls a documented libc/Win32 function with scalar or local
+// arguments; no pointer escapes and every error is reported rather than ignored.
 //! Graceful close (WM_CLOSE / Ctrl+C) is a later phase; Phase 0 exposes force termination and
 //! suspend/resume with honest errors.
 

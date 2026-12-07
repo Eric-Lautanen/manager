@@ -250,6 +250,9 @@ pub struct App {
     overrides: std::collections::BTreeMap<String, String>,
     source_name: String,
     glossary: Vec<(String, String, String, String)>,
+    alert_rules: Vec<crate::alert::Rule>,
+    alert_state: crate::alert::AlertState,
+    alerts_fired: Vec<String>,
     session: Session,
     start_minimized: bool,
     minimized_once: bool,
@@ -278,6 +281,10 @@ impl App {
         }
         let glossary = fs::read_to_string(&glossary_path)
             .map(|text| crate::explain::load_glossary(&text))
+            .unwrap_or_default();
+        let alert_rules = fs::read_to_string(config.join("alerts.cfg"))
+            .ok()
+            .and_then(|text| crate::alert::parse(&text).ok())
             .unwrap_or_default();
         let settings = Settings::load();
         let session = load_session();
@@ -323,6 +330,9 @@ impl App {
             overrides,
             source_name,
             glossary,
+            alert_rules,
+            alert_state: crate::alert::AlertState::default(),
+            alerts_fired: Vec::new(),
             session,
             start_minimized: settings.start_minimized,
             minimized_once: false,
@@ -470,6 +480,11 @@ impl App {
             if let Some(snap) = latest {
                 self.snapshot = snap;
             }
+        }
+        if !self.alert_rules.is_empty() {
+            let fired =
+                crate::alert::evaluate(&self.snapshot, &self.alert_rules, &mut self.alert_state);
+            self.alerts_fired = fired.into_iter().map(|f| f.message).collect();
         }
         if self.theme_auto && platform::system_prefers_dark() != (self.theme.bg == Theme::dark().bg)
         {
@@ -914,6 +929,19 @@ impl App {
                 "limited view · F1 help"
             },
         );
+        if let Some(message) = self.alerts_fired.first() {
+            canvas.draw_text(
+                &self.fonts,
+                &format!("alert: {}", truncate(message, 90)),
+                12.0 * self.scale,
+                self.height - 26.0 * self.scale,
+                TextSpec {
+                    size: 11.0 * self.scale,
+                    style: FontStyle::Bold,
+                    color: self.theme.accent,
+                },
+            );
+        }
         canvas.draw_text(
             &self.fonts,
             &status,

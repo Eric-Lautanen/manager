@@ -71,5 +71,8 @@ banned: warnings get fixed, not hidden. Every change must pass `cargo fmt --chec
 `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo build --release` on Windows,
 macOS and Ubuntu. Unsafe FFI is isolated in `sys/` and `platform/` with `SAFETY` comments.
 
-MIT licensed. Early macOS and Linux builds are beta until a human has tried them on real
-desktops; GPU, sensors, IME, high-DPI and accessibility limits are documented honestly.
+MIT licensed. Releases are per-user installs with `SHA256SUMS` (see `docs/PACKAGING.md`). The
+auto-updater is not wired yet — upgrades are manual and checksum-verified until its consent and
+staged-install path is ported from the editor. Early macOS and Linux builds are beta until a human
+has tried them on real desktops; GPU, sensors, IME, high-DPI and accessibility limits are
+documented honestly (`docs/ACCESSIBILITY.md`).

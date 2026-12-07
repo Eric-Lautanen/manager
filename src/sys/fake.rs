@@ -8,7 +8,7 @@ use crate::model::{
 use crate::sys::{Source, SourceError};
 use std::collections::BTreeSet;
 
-pub const SCENARIOS: [&str; 5] = ["steady", "churn", "unavailable", "pid-reuse", "hung"];
+pub const SCENARIOS: [&str; 6] = ["steady", "churn", "unavailable", "pid-reuse", "hung", "big"];
 
 pub struct FakeSource {
     scenario: String,
@@ -170,6 +170,19 @@ impl Source for FakeSource {
                 "other"
             }
             .into();
+        }
+        if self.scenario == "big" {
+            for i in 0..5_000u32 {
+                let mut p = self.process(
+                    10_000 + i,
+                    "worker",
+                    10_000 + i as i64,
+                    (i % 100) as f64 * 0.01,
+                    1024 * 1024,
+                );
+                p.parent_pid = Some(1);
+                processes.push(p);
+            }
         }
         snap.processes = processes;
         snap.system.process_count = Metric::Value(snap.processes.len());

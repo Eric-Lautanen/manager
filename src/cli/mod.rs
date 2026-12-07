@@ -2,6 +2,7 @@
 //! Hand-rolled argument parsing: no dependencies, meaningful exit codes, safe output escaping.
 
 use crate::act::{self, KillOptions};
+use crate::alert;
 use crate::explain;
 use crate::io::{self, AuditLog};
 use crate::model::{Capability, Metric, Snapshot, Unavailable};
@@ -58,6 +59,7 @@ Commands:
   why <pid|name>             ancestry and context (the explain engine)
   export <csv|json|md|tree> [file]  export the filtered process list
   slow                       deterministic slow-down rules
+  alerts [check]             list alert rules / evaluate them once
   snapshot save [file]       save a redacted snapshot (default: config/snapshot-<time>.json)
   snapshot open <file>       open a snapshot read-only and print its summary
   kill <pid|name> [--force] [--tree] [--all] [--dry-run]
@@ -68,6 +70,7 @@ Commands:
   settings [key=value]       view or change manager.cfg (launch_at_login, start_minimized,
                              refresh_ms, cpu_convention)
   scenarios                  list fake scenarios
+  --diagnose                 print OS/build info without listing processes
   --version | --help
 
 One-shot commands sample twice ~300 ms apart so CPU percentages have a delta.
@@ -196,6 +199,21 @@ fn execute(args: Vec<String>) -> Result<(), String> {
             println!("manager {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        "--diagnose" => {
+            println!("manager {}", env!("CARGO_PKG_VERSION"));
+            println!("os: {} {}", std::env::consts::OS, std::env::consts::ARCH);
+            println!(
+                "logical CPUs: {:?}",
+                std::thread::available_parallelism().map(|n| n.get())
+            );
+            println!(
+                "config: {}",
+                io::config_dir(opts.config_dir.clone()).display()
+            );
+            println!("sources: real (OS), fake (scripted)");
+            println!("this command never lists processes or command lines");
+            return Ok(());
+        }
         "scenarios" => {
             for name in SCENARIOS {
                 println!("{name}");
@@ -245,6 +263,30 @@ fn execute(args: Vec<String>) -> Result<(), String> {
             let p = resolve(&snap, target)?;
             for line in explain::why_running(&snap, p.id) {
                 println!("[{}] {}", line.confidence, io::json_string(&line.text));
+            }
+            Ok(())
+        }
+        "alerts" => {
+            let path = io::config_dir(opts.config_dir.clone()).join("alerts.cfg");
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let rules = alert::parse(&text)?;
+            if opts.command.get(1).is_some_and(|s| s == "check") {
+                let mut state = alert::AlertState::default();
+                let fired = alert::evaluate(&snap, &rules, &mut state);
+                if fired.is_empty() {
+                    println!("no alerts fired");
+                }
+                for item in fired {
+                    println!("{}", item.message);
+                    alert::notify(&item.message);
+                }
+            } else {
+                for rule in rules {
+                    println!(
+                        "{}: {} {} {} for {}s",
+                        rule.name, rule.subject, rule.op, rule.threshold, rule.sustain_secs
+                    );
+                }
             }
             Ok(())
         }

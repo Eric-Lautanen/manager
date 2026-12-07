@@ -100,6 +100,19 @@ commandments: when we deviate, we say why here.
   surface area; capabilities are still reported honestly in About and the snapshot file.
   The updater and packaging remain Phase 5 work, so no beta is published from this commit.
 
+## 2026-12-07 — Phase 5 distribution
+
+- **Alerts:** `alerts.cfg` rules with sustain and one-minute cooldown, evaluated from snapshots;
+  `manager alerts check` and a quiet in-app banner. Notifications use OS tools with the message as
+  a separate argument where available. Alerts are off until a rule file exists.
+- **Packaging:** per-user install scripts for Windows/Linux/macOS and a tagged release workflow
+  with explicit `SHA256SUMS` generation (no wildcard that could swallow the manifest).
+- **Updater:** deliberately not ported in this commit. It needs OS HTTPS helpers, a consent UI
+  and a staged installer launch before it can be trusted; a fake or unverified updater would be
+  worse than a documented manual upgrade. The editor implementation remains the reference in
+  `tmp/editor`. See `docs/PACKAGING.md`.
+- **Soak/performance:** an ignored 5,000-process/120-tick test is available for nightly/CI use.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

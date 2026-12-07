@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  artifacts:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Windows artifact
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/manager.exe -DestinationPath manager-${{ github.ref_name }}-windows-x86_64.zip
+      - name: Linux artifact
+        if: runner.os == 'Linux'
+        run: tar -czf manager-${{ github.ref_name }}-linux-x86_64.tar.gz -C target/release manager
+      - name: macOS artifact
+        if: runner.os == 'macOS'
+        run: chmod +x packaging/macos/bundle.sh && packaging/macos/bundle.sh target/release/manager manager-${{ github.ref_name }}-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manager-${{ matrix.os }}
+          path: |
+            manager-*.zip
+            manager-*.tar.gz
+
+  publish:
+    needs: artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            Early release: Windows is best tested; macOS and Linux builds are beta and
+            marked unverified on hardware-dependent features. See docs/ACCESSIBILITY.md.
