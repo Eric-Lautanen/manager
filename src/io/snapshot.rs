@@ -7,7 +7,7 @@ use crate::model::{
     Capability, CpuKind, CpuLedger, ExitedRecord, HistoryPoint, MemoryHealth, Metric, ProcessId,
     ProcessRecord, ProcessState, Snapshot, Unavailable,
 };
-use crate::time::format_utc;
+use crate::time::{format_utc, parse_utc};
 use std::fs;
 use std::path::Path;
 
@@ -403,6 +403,11 @@ pub fn from_value(v: &Value) -> Result<Snapshot, String> {
         return Err(format!("unsupported snapshot version {version}"));
     }
     let mut snap = Snapshot::empty();
+    snap.taken_at_wall = v
+        .get("taken_at")
+        .and_then(Value::as_str)
+        .and_then(parse_utc)
+        .unwrap_or(0);
     snap.capabilities = v
         .get("capabilities")
         .and_then(Value::as_array)
@@ -548,6 +553,7 @@ mod tests {
         let value = to_value(&snap, false);
         let restored = from_value(&value).unwrap();
         assert_eq!(restored.processes.len(), snap.processes.len());
+        assert_eq!(restored.taken_at_wall, snap.taken_at_wall);
         assert_eq!(restored.processes[0].name, snap.processes[0].name);
         assert_eq!(restored.processes[0].cpu_pct, snap.processes[0].cpu_pct);
 
