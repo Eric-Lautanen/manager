@@ -1,0 +1,331 @@
+//! Win32 data source. Documented APIs first (Toolhelp32, GetSystemTimes, GlobalMemoryStatusEx,
+//! GetProcessTimes, psapi). `NtQuerySystemInformation` and other NT-level calls are a later
+//! optimisation; this module keeps every `unsafe` block local and explained.
+
+use crate::model::{
+    Capability, CoreRecord, CpuKind, MemoryHealth, Metric, ProcessRecord, ProcessState, Snapshot,
+    Unavailable,
+};
+use crate::sys::{Source, SourceError};
+use crate::time::{Clock, SystemClock};
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+impl FileTime {
+    fn seconds(self) -> f64 {
+        (((self.high as u64) << 32) | self.low as u64) as f64 / 10_000_000.0
+    }
+}
+
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    default_heap_id: usize,
+    module_id: u32,
+    threads: u32,
+    parent_pid: u32,
+    base_priority: i32,
+    flags: u32,
+    exe_file: [u16; 260],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    size: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    page_file_usage: usize,
+    peak_page_file_usage: usize,
+    private_usage: usize,
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    fn GetProcessMemoryInfo(
+        process: *mut c_void,
+        counters: *mut ProcessMemoryCounters,
+        size: u32,
+    ) -> i32;
+}
+
+extern "system" {
+    fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+    fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn GetProcessTimes(
+        process: *mut c_void,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn QueryFullProcessImageNameW(
+        process: *mut c_void,
+        flags: u32,
+        name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn GetProcessHandleCount(process: *mut c_void, count: *mut u32) -> i32;
+    fn GetPriorityClass(process: *mut c_void) -> u32;
+    fn GetTickCount64() -> u64;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FileTime>() == 8);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<MemoryStatusEx>() == 64);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ProcessEntry32W>() == 568);
+
+pub struct WindowsSource;
+
+impl WindowsSource {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn last_error() -> u32 {
+        // SAFETY: GetLastError has no arguments and no memory safety requirements.
+        unsafe { GetLastError() }
+    }
+
+    fn name_from_wide(wide: &[u16]) -> String {
+        let len = wide.iter().position(|c| *c == 0).unwrap_or(wide.len());
+        String::from_utf16_lossy(&wide[..len])
+    }
+
+    fn process_record(entry: &ProcessEntry32W) -> ProcessRecord {
+        let name = Self::name_from_wide(&entry.exe_file);
+        let mut rec = ProcessRecord::new(entry.pid, 0, name);
+        rec.parent_pid = (entry.parent_pid != 0).then_some(entry.parent_pid);
+        rec.threads = Metric::Value(entry.threads);
+        rec.state = ProcessState::Running;
+        // SAFETY: OpenProcess either returns a valid handle or null; we never dereference it
+        // except through Win32 calls, and always close it below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.pid) };
+        if handle.is_null() {
+            rec.path = Metric::Unavailable(Unavailable::AccessDenied);
+            rec.cmdline = Metric::Unavailable(Unavailable::AccessDenied);
+            rec.cpu_time = Metric::Unavailable(Unavailable::AccessDenied);
+            rec.handles = Metric::Unavailable(Unavailable::AccessDenied);
+            rec.priority = Metric::Unavailable(Unavailable::AccessDenied);
+            return rec;
+        }
+        // SAFETY: all four FILETIME out-pointers are valid stack slots for the duration of the
+        // call; GetProcessTimes writes 32 bytes total.
+        unsafe {
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                let mut wide = [0u16; 32768];
+                let mut len = wide.len() as u32;
+                if QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len) != 0 {
+                    rec.path = Metric::Value(Self::name_from_wide(&wide[..len as usize]));
+                }
+                rec.cpu_time = Metric::Value(kernel.seconds() + user.seconds());
+                let creation_unix = creation.seconds() - 11_644_473_600.0;
+                rec.start = (creation_unix * 1000.0) as i64;
+                rec.age_secs =
+                    Metric::Value((SystemClock.now_wall() as f64 - creation_unix).max(0.0));
+                let _ = exit; // exit time is kept for the kill-diagnosis path later
+            }
+            let mut handles = 0u32;
+            if GetProcessHandleCount(handle, &mut handles) != 0 {
+                rec.handles = Metric::Value(handles as u64);
+            }
+            let class = GetPriorityClass(handle);
+            rec.priority = match class {
+                0 => Metric::Unavailable(Unavailable::AccessDenied),
+                IDLE_PRIORITY_CLASS => Metric::Value(-2),
+                BELOW_NORMAL_PRIORITY_CLASS => Metric::Value(-1),
+                HIGH_PRIORITY_CLASS => Metric::Value(1),
+                ABOVE_NORMAL_PRIORITY_CLASS => Metric::Value(2),
+                _ => Metric::Value(0),
+            };
+            let mut counters = ProcessMemoryCounters {
+                size: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                ..Default::default()
+            };
+            if GetProcessMemoryInfo(handle, &mut counters, counters.size) != 0 {
+                rec.mem = Metric::Value(counters.working_set_size as u64);
+                rec.mem_virtual = Metric::Value(counters.page_file_usage as u64);
+            }
+            // SAFETY: `handle` came from OpenProcess above and is not used after this call.
+            CloseHandle(handle);
+        }
+        rec
+    }
+}
+
+extern "system" {
+    fn GetLastError() -> u32;
+}
+
+impl Default for WindowsSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Source for WindowsSource {
+    fn sample(&mut self) -> Result<Snapshot, SourceError> {
+        let clock = SystemClock;
+        let mut snap = Snapshot::empty();
+        snap.taken_at_wall = clock.now_wall();
+        snap.taken_at_mono = clock.now_mono();
+        snap.capabilities.extend([
+            Capability::CpuTotal,
+            Capability::Memory,
+            Capability::Owner,
+            Capability::Windows,
+        ]);
+        if let Ok(n) = std::thread::available_parallelism() {
+            snap.system.cores = (0..n.get())
+                .map(|_| CoreRecord {
+                    usage: Metric::Unavailable(Unavailable::NotSupported),
+                    frequency_mhz: Metric::Unavailable(Unavailable::NotSupported),
+                    kind: CpuKind::Unknown,
+                })
+                .collect();
+        }
+
+        // SAFETY: the three out-pointers are valid stack slots; GetSystemTimes writes 24 bytes.
+        unsafe {
+            let mut idle = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+                snap.system.cpu_user = Metric::Value(user.seconds() as f32);
+                snap.system.cpu_idle = Metric::Value(idle.seconds() as f32);
+                snap.system.cpu_kernel =
+                    Metric::Value((kernel.seconds() - idle.seconds()).max(0.0) as f32);
+                snap.capabilities.insert(Capability::CpuTotal);
+            }
+            let mut status = MemoryStatusEx {
+                length: std::mem::size_of::<MemoryStatusEx>() as u32,
+                memory_load: 0,
+                total_phys: 0,
+                avail_phys: 0,
+                total_page_file: 0,
+                avail_page_file: 0,
+                total_virtual: 0,
+                avail_virtual: 0,
+                avail_extended_virtual: 0,
+            };
+            if GlobalMemoryStatusEx(&mut status) != 0 {
+                snap.system.mem_total = Metric::Value(status.total_phys);
+                snap.system.mem_available = Metric::Value(status.avail_phys);
+                snap.system.mem_used = Metric::Value(status.total_phys - status.avail_phys);
+                snap.system.swap_used = Metric::Value(
+                    status
+                        .total_page_file
+                        .saturating_sub(status.avail_page_file),
+                );
+                let ratio = status.avail_phys as f64 / status.total_phys.max(1) as f64;
+                snap.system.memory_health = if ratio < 0.05 {
+                    MemoryHealth::Critical
+                } else if ratio < 0.15 {
+                    MemoryHealth::Warning
+                } else {
+                    MemoryHealth::Normal
+                };
+                snap.system.memory_health_source = "available memory + commit ratio".into();
+            }
+            snap.system.uptime_secs = Metric::Value(GetTickCount64() / 1000);
+        }
+
+        // SAFETY: CreateToolhelp32Snapshot returns a snapshot handle or INVALID_HANDLE_VALUE;
+        // PROCESSENTRY32W is zero-initialised with its size field set as Win32 requires.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot != INVALID_HANDLE_VALUE && !snapshot.is_null() {
+                let mut entry = std::mem::zeroed::<ProcessEntry32W>();
+                entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snapshot, &mut entry) != 0 {
+                    loop {
+                        if entry.pid != 0 {
+                            snap.processes.push(Self::process_record(&entry));
+                        }
+                        entry = std::mem::zeroed::<ProcessEntry32W>();
+                        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                        if Process32NextW(snapshot, &mut entry) == 0 {
+                            let err = Self::last_error();
+                            if err != ERROR_NO_MORE_FILES {
+                                return Err(SourceError::Io(std::io::Error::from_raw_os_error(
+                                    err as i32,
+                                )));
+                            }
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        snap.system.process_count = Metric::Value(snap.processes.len());
+        snap.system.cpu_total = Metric::Unavailable(Unavailable::NotYetSampled);
+        snap.ledger.busy = Metric::Unavailable(Unavailable::NotYetSampled);
+        snap.ledger.attributed = Metric::Unavailable(Unavailable::NotYetSampled);
+        snap.ledger.unattributed = Metric::Unavailable(Unavailable::NotYetSampled);
+        Ok(snap)
+    }
+
+    fn capabilities(&self) -> BTreeSet<Capability> {
+        [
+            Capability::CpuTotal,
+            Capability::Memory,
+            Capability::Owner,
+            Capability::Windows,
+            Capability::Suspend,
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn name(&self) -> String {
+        "windows:win32".into()
+    }
+}

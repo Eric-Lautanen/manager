@@ -1,0 +1,23 @@
+[package]
+name = "manager"
+version = "0.1.0"
+edition = "2021"
+description = "A small, native, dependency-free system monitor and process manager."
+license = "MIT"
+
+# NO dependencies. Ever.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(manager_check_win)",
+    "cfg(manager_check_linux)",
+    "cfg(manager_check_macos)",
+] }

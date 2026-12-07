@@ -1,0 +1,333 @@
+//! Sampler logic: turns raw cumulative counters from a `Source` into rates, a CPU ledger,
+//! bounded history and lifecycle rows. Pure with respect to the OS — fully testable with the
+//! fake source.
+
+use crate::model::{Capability, CpuLedger, ExitedRecord, Metric, ProcessId, Snapshot, Unavailable};
+use crate::sys::{Source, SourceError};
+use crate::time::Clock;
+use std::collections::{HashMap, VecDeque};
+
+const HISTORY_CAPACITY: usize = 512;
+const EXITED_CAPACITY: usize = 24;
+const EXITED_LIFETIME_SECS: i64 = 10;
+const MAX_CLOCK_SKEW_SECS: f64 = 2.0;
+
+/// Fixed-size ring buffer, preallocated so a low-memory machine does not stall on allocation.
+pub struct Ring<T> {
+    items: VecDeque<T>,
+    capacity: usize,
+}
+
+impl<T> Ring<T> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            items: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    pub fn push(&mut self, item: T) {
+        if self.items.len() == self.capacity {
+            self.items.pop_front();
+        }
+        self.items.push_back(item);
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn latest(&self) -> Option<&T> {
+        self.items.back()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter()
+    }
+}
+
+pub struct Sampler<S: Source, C: Clock> {
+    source: S,
+    clock: C,
+    previous: Option<Snapshot>,
+    history: Ring<Snapshot>,
+    exited: Vec<ExitedRecord>,
+}
+
+impl<S: Source, C: Clock> Sampler<S, C> {
+    pub fn new(source: S, clock: C) -> Self {
+        Self {
+            source,
+            clock,
+            previous: None,
+            history: Ring::new(HISTORY_CAPACITY),
+            exited: Vec::new(),
+        }
+    }
+
+    pub fn history(&self) -> &Ring<Snapshot> {
+        &self.history
+    }
+
+    pub fn source_name(&self) -> String {
+        self.source.name()
+    }
+
+    pub fn capabilities(&self) -> Vec<Capability> {
+        self.source.capabilities().into_iter().collect()
+    }
+
+    /// Sample once. The first tick has no rates; a clock jump discards this tick's rates rather
+    /// than showing a 4 000% spike.
+    pub fn tick(&mut self) -> Result<Snapshot, SourceError> {
+        let mut snap = self.source.sample()?;
+        snap.taken_at_wall = self.clock.now_wall();
+        snap.taken_at_mono = self.clock.now_mono();
+        let Some(prev) = self.previous.clone() else {
+            self.remember(&snap);
+            return Ok(snap);
+        };
+
+        let wall = (snap.taken_at_wall - prev.taken_at_wall) as f64;
+        let mono = snap.taken_at_mono.saturating_sub(prev.taken_at_mono) as f64 / 1000.0;
+        // Rates use monotonic time; wall time is only a sanity check for sleep/resume jumps.
+        // A sub-second sample has wall delta 0, which is normal and must not discard it.
+        if mono <= 0.0 || (wall - mono).abs() > MAX_CLOCK_SKEW_SECS {
+            mark_rates_unavailable(&mut snap);
+            self.remember(&snap);
+            return Ok(snap);
+        }
+
+        let cpu_count = snap.system.cores.len().max(1) as f64;
+        let denom = mono * cpu_count;
+        let prev_busy = prev
+            .system
+            .cpu_user
+            .value()
+            .zip(prev.system.cpu_kernel.value());
+        let now_busy = snap
+            .system
+            .cpu_user
+            .value()
+            .zip(snap.system.cpu_kernel.value());
+        if let (Some((pu, pk)), Some((nu, nk))) = (prev_busy, now_busy) {
+            let delta = (nu + nk) - (pu + pk);
+            snap.system.cpu_total =
+                Metric::Value((100.0 * delta as f64 / denom).clamp(0.0, 100.0 * cpu_count) as f32);
+        }
+
+        for (i, core) in snap.system.cores.iter_mut().enumerate() {
+            if let (Some(a), Some(b)) = (
+                prev.system.cores.get(i).and_then(|c| c.usage.value()),
+                core.usage.value(),
+            ) {
+                core.usage =
+                    Metric::Value((100.0 * ((b - a) as f64) / mono).clamp(0.0, 100.0) as f32);
+            }
+        }
+
+        let prev_by_id: HashMap<ProcessId, &crate::model::ProcessRecord> =
+            prev.processes.iter().map(|p| (p.id, p)).collect();
+        let mut attributed = 0.0f32;
+        for process in &mut snap.processes {
+            if let Some(old) = prev_by_id.get(&process.id) {
+                if let (Some(a), Some(b)) = (old.cpu_time.value(), process.cpu_time.value()) {
+                    let pct = (100.0 * (b - a) / denom).clamp(0.0, 100.0 * cpu_count) as f32;
+                    process.cpu_pct = Metric::Value(pct);
+                    attributed += pct;
+                }
+                process.disk_read_bps =
+                    rate_per_second(old.disk_read_bps, process.disk_read_bps, mono);
+                process.disk_write_bps =
+                    rate_per_second(old.disk_write_bps, process.disk_write_bps, mono);
+            }
+            if process.start > 0 {
+                process.age_secs = Metric::Value(
+                    (snap.taken_at_wall as f64 - process.start as f64 / 1000.0).max(0.0),
+                );
+            }
+        }
+
+        snap.system.disk_read_bps =
+            rate_per_second(prev.system.disk_read_bps, snap.system.disk_read_bps, mono);
+        snap.system.disk_write_bps =
+            rate_per_second(prev.system.disk_write_bps, snap.system.disk_write_bps, mono);
+        snap.system.net_rx_bps =
+            rate_per_second(prev.system.net_rx_bps, snap.system.net_rx_bps, mono);
+        snap.system.net_tx_bps =
+            rate_per_second(prev.system.net_tx_bps, snap.system.net_tx_bps, mono);
+
+        let now_ids: Vec<ProcessId> = snap.processes.iter().map(|p| p.id).collect();
+        for old in &prev.processes {
+            if !now_ids.contains(&old.id) {
+                self.exited.push(ExitedRecord {
+                    id: old.id,
+                    name: old.name.clone(),
+                    last_cpu_time: old.cpu_time,
+                    peak_mem: old.mem,
+                    exited_at: snap.taken_at_wall,
+                });
+            }
+        }
+        self.exited
+            .retain(|e| snap.taken_at_wall - e.exited_at <= EXITED_LIFETIME_SECS);
+        if self.exited.len() > EXITED_CAPACITY {
+            self.exited.drain(..self.exited.len() - EXITED_CAPACITY);
+        }
+        snap.exited = self.exited.clone();
+        snap.churn = snap.churn.saturating_sub(prev.churn);
+
+        if let Some(busy) = snap.system.cpu_total.value() {
+            snap.ledger = CpuLedger {
+                busy: Metric::Value(busy),
+                attributed: Metric::Value(attributed),
+                unattributed: Metric::Value((busy - attributed).max(0.0)),
+            };
+        }
+        self.remember(&snap);
+        Ok(snap)
+    }
+
+    fn remember(&mut self, snap: &Snapshot) {
+        self.history.push(snap.clone());
+        self.previous = Some(snap.clone());
+    }
+}
+
+fn rate_per_second(previous: Metric<f64>, current: Metric<f64>, seconds: f64) -> Metric<f64> {
+    match (previous.value(), current.value()) {
+        (Some(a), Some(b)) if b >= a => Metric::Value((b - a) / seconds),
+        (Some(_), Some(_)) => Metric::Unavailable(Unavailable::Unknown),
+        (_, _) => Metric::Unavailable(Unavailable::NotYetSampled),
+    }
+}
+
+fn mark_rates_unavailable(snap: &mut Snapshot) {
+    let reason = Metric::Unavailable(Unavailable::Unknown);
+    snap.system.cpu_total = reason;
+    for core in &mut snap.system.cores {
+        core.usage = reason;
+    }
+    for process in &mut snap.processes {
+        process.cpu_pct = reason;
+    }
+    snap.ledger.busy = reason;
+    snap.ledger.attributed = reason;
+    snap.ledger.unattributed = reason;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::fake::{FakeSource, SCENARIOS};
+    use crate::time::Clock;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct AdvanceClock {
+        wall: Rc<Cell<i64>>,
+        mono: Rc<Cell<u64>>,
+    }
+
+    impl AdvanceClock {
+        fn new(wall: i64, mono: u64) -> Self {
+            Self {
+                wall: Rc::new(Cell::new(wall)),
+                mono: Rc::new(Cell::new(mono)),
+            }
+        }
+
+        fn advance(&self, wall: i64, mono: u64) {
+            self.wall.set(self.wall.get() + wall);
+            self.mono.set(self.mono.get() + mono);
+        }
+    }
+
+    impl Clock for AdvanceClock {
+        fn now_wall(&self) -> i64 {
+            self.wall.get()
+        }
+        fn now_mono(&self) -> u64 {
+            self.mono.get()
+        }
+    }
+
+    #[test]
+    fn scenarios_are_all_scripted() {
+        assert_eq!(SCENARIOS.len(), 5);
+        for name in SCENARIOS {
+            assert!(FakeSource::new(name).is_ok());
+        }
+        assert!(FakeSource::new("nope").is_err());
+    }
+
+    #[test]
+    fn first_tick_has_no_rates_second_tick_has_ledger() {
+        let clock = AdvanceClock::new(1_765_123_200, 0);
+        let mut s = Sampler::new(FakeSource::new("steady").unwrap(), clock.clone());
+        let first = s.tick().unwrap();
+        assert_eq!(
+            first.system.cpu_total.reason(),
+            Some(Unavailable::NotYetSampled)
+        );
+        assert_eq!(s.history().len(), 1);
+
+        clock.advance(1, 1000);
+        let second = s.tick().unwrap();
+        assert!(second.system.cpu_total.value().is_some());
+        assert!(second.system.cores[0].usage.value().is_some());
+        assert!(second.processes[0].cpu_pct.value().is_some());
+        assert_eq!(s.history().len(), 2);
+        let busy = second.ledger.busy.value().unwrap();
+        let attributed = second.ledger.attributed.value().unwrap();
+        let unattributed = second.ledger.unattributed.value().unwrap();
+        assert!((busy - attributed - unattributed).abs() < 0.01);
+        assert_eq!(second.exited.len(), 0);
+        assert_eq!(second.churn, 0);
+    }
+
+    #[test]
+    fn clock_jump_discards_rates() {
+        let clock = AdvanceClock::new(1_765_123_200, 0);
+        let mut s = Sampler::new(FakeSource::new("steady").unwrap(), clock.clone());
+        s.tick().unwrap();
+        clock.advance(3600, 1);
+        let snap = s.tick().unwrap();
+        assert_eq!(snap.system.cpu_total.reason(), Some(Unavailable::Unknown));
+        assert_eq!(snap.ledger.busy.reason(), Some(Unavailable::Unknown));
+    }
+
+    #[test]
+    fn churn_and_pid_reuse_are_tracked_by_full_identity() {
+        let clock = AdvanceClock::new(1_765_123_200, 0);
+        let mut s = Sampler::new(FakeSource::new("churn").unwrap(), clock.clone());
+        s.tick().unwrap();
+        clock.advance(1, 1000);
+        let snap = s.tick().unwrap();
+        assert_eq!(snap.churn, 1);
+        assert!(snap.exited.iter().any(|e| e.name == "shorty"));
+
+        let reuse_clock = AdvanceClock::new(1_765_123_200, 0);
+        let mut reuse = Sampler::new(FakeSource::new("pid-reuse").unwrap(), reuse_clock.clone());
+        reuse.tick().unwrap();
+        reuse_clock.advance(1, 1000);
+        let snap = reuse.tick().unwrap();
+        assert!(snap.exited.iter().any(|e| e.id.pid == 200));
+    }
+
+    #[test]
+    fn ring_buffer_is_bounded() {
+        let mut ring = Ring::new(3);
+        for i in 0..5 {
+            ring.push(i);
+        }
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.latest(), Some(&4));
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), [2, 3, 4]);
+    }
+}

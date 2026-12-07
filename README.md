@@ -1,0 +1,36 @@
+# manager
+
+A small, native, dependency-free system monitor and process manager. **Every process, every
+resource, one calm window, the same on Windows, macOS and Linux.** It tells you what each number
+means, and it is never the thing slowing your machine down.
+
+Status: Phase 0 (foundations). The CLI works today; the custom-rendered GUI arrives in Phase 1.
+See [ROADMAP.md](ROADMAP.md), [docs/METRICS.md](docs/METRICS.md) for metric definitions and
+[docs/FORMAT.md](docs/FORMAT.md) for file formats.
+
+```sh
+cargo build --release
+manager list --sort cpu --top 20
+manager info <pid>
+manager stats --ledger
+manager why <pid>
+manager kill <pid> --dry-run
+manager --source fake:churn --fake-clock 1765123200 list
+```
+
+`list`, `info`, `stats` and `why` sample twice ~300 ms apart so CPU percentages have a real
+delta. `--source fake:scenario` gives a scripted deterministic machine for tests and screenshots;
+`manager scenarios` lists the scenarios. `--json` and `--csv` are safe for agents and scripts
+(with spreadsheet formula prefixes neutralised).
+
+No account, no telemetry, no cloud. The process list is live OS state — nothing is stored as a
+task database. Destructive actions are explicit, check protection rules, are recorded in a
+500 KB capped audit log (`manager audit`), and support `--dry-run`.
+
+`[dependencies]` is empty and CI fails if it stops being empty. `#[allow(...)]` suppressions are
+banned: warnings get fixed, not hidden. Every change must pass `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo build --release` on Windows,
+macOS and Ubuntu. Unsafe FFI is isolated in `sys/` and `platform/` with `SAFETY` comments.
+
+MIT licensed. Early macOS and Linux builds are beta until a human has tried them on real
+desktops; GPU, sensors, IME, high-DPI and accessibility limits are documented honestly.
