@@ -145,6 +145,7 @@ enum PaletteAction {
     Help,
     NextSort,
     Quit,
+    WhySlow,
 }
 
 const PALETTE: &[(&str, PaletteAction)] = &[
@@ -158,6 +159,7 @@ const PALETTE: &[(&str, PaletteAction)] = &[
     ("pause / resume updates", PaletteAction::Pause),
     ("next sort column", PaletteAction::NextSort),
     ("help", PaletteAction::Help),
+    ("why is the machine slow?", PaletteAction::WhySlow),
     ("quit", PaletteAction::Quit),
 ];
 
@@ -240,12 +242,14 @@ pub struct App {
     show_help: bool,
     show_detail: bool,
     show_why: bool,
+    show_slow: bool,
     show_about: bool,
     palette_open: bool,
     palette_query: String,
     palette_index: usize,
     overrides: std::collections::BTreeMap<String, String>,
     source_name: String,
+    glossary: Vec<(String, String, String, String)>,
     session: Session,
     start_minimized: bool,
     minimized_once: bool,
@@ -262,9 +266,18 @@ impl App {
         source_name: String,
     ) -> Self {
         let dark = platform::system_prefers_dark();
-        let overrides = fs::read_to_string(io::config_dir(None).join("keys.cfg"))
+        let config = io::config_dir(None);
+        let overrides = fs::read_to_string(config.join("keys.cfg"))
             .ok()
             .and_then(|text| keymap::parse_keys_cfg(&text).ok())
+            .unwrap_or_default();
+        let glossary_path = config.join("known.txt");
+        if !glossary_path.exists() {
+            let _ = fs::create_dir_all(&config);
+            let _ = fs::write(&glossary_path, include_str!("../../samples/known.txt"));
+        }
+        let glossary = fs::read_to_string(&glossary_path)
+            .map(|text| crate::explain::load_glossary(&text))
             .unwrap_or_default();
         let settings = Settings::load();
         let session = load_session();
@@ -302,12 +315,14 @@ impl App {
             show_help: false,
             show_detail: false,
             show_why: false,
+            show_slow: false,
             show_about: false,
             palette_open: false,
             palette_query: String::new(),
             palette_index: 0,
             overrides,
             source_name,
+            glossary,
             session,
             start_minimized: settings.start_minimized,
             minimized_once: false,
@@ -536,6 +551,7 @@ impl App {
                 .store(true, std::sync::atomic::Ordering::Relaxed),
             PaletteAction::Pause => self.paused = !self.paused,
             PaletteAction::Help => self.show_help = !self.show_help,
+            PaletteAction::WhySlow => self.show_slow = !self.show_slow,
             PaletteAction::NextSort => self.sort = self.sort.next(),
             PaletteAction::Quit => host.quit(),
         }
@@ -1059,6 +1075,23 @@ impl App {
                     color: self.theme.muted,
                 },
             );
+        } else if self.show_slow {
+            let x = 24.0 * self.scale;
+            let mut y = ROW_Y * self.scale;
+            for line in crate::explain::why_slow(&self.snapshot) {
+                canvas.draw_text(
+                    &self.fonts,
+                    &format!("[{}] {}", line.confidence, truncate(&line.text, 100)),
+                    x,
+                    y,
+                    TextSpec {
+                        size: 12.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.fg,
+                    },
+                );
+                y += 18.0 * self.scale;
+            }
         } else if self.show_why {
             let x = 24.0 * self.scale;
             let mut y = ROW_Y * self.scale;
@@ -1115,7 +1148,7 @@ impl App {
             if let Some(p) = self.selected() {
                 let x = self.width - 320.0 * self.scale;
                 let mut y = ROW_Y * self.scale;
-                for line in [
+                let mut lines = vec![
                     format!("PID {}  {}", p.id.pid, p.display_name()),
                     format!("state: {}", p.state.as_str()),
                     format!("path: {}", p.path),
@@ -1123,7 +1156,11 @@ impl App {
                     format!("cpu: {}  total {}", p.cpu_pct, p.cpu_time),
                     format!("mem: {}", format_bytes(p.mem)),
                     format!("age: {}", p.age_secs),
-                ] {
+                ];
+                if let Some(note) = crate::explain::glossary_note(p, &self.glossary) {
+                    lines.push(format!("note: {}", truncate(&note, 60)));
+                }
+                for line in lines {
                     canvas.draw_text(
                         &self.fonts,
                         &truncate(&line, 44),

@@ -194,6 +194,94 @@ pub fn kill_diagnosis(snapshot: &Snapshot, id: ProcessId) -> Vec<ExplainLine> {
     lines
 }
 
+/// Deterministic rules over the current snapshot. No model, no scoring, no scolding: plain
+/// statements labelled with how sure we are. An empty or inconclusive snapshot says so.
+pub fn why_slow(snapshot: &Snapshot) -> Vec<ExplainLine> {
+    let mut lines = Vec::new();
+    if let Some(cpu) = snapshot.system.cpu_total.value() {
+        if cpu > 80.0 {
+            let mut top: Vec<(&ProcessRecord, f32)> = snapshot
+                .processes
+                .iter()
+                .filter_map(|p| p.cpu_pct.value().map(|v| (p, v)))
+                .collect();
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let names: Vec<String> = top
+                .iter()
+                .take(3)
+                .map(|(p, v)| format!("{} ({v:.0}%)", p.display_name()))
+                .collect();
+            lines.push(ExplainLine::new(
+                Confidence::Confirmed,
+                format!(
+                    "CPU is near saturation ({cpu:.0}%); busiest: {}",
+                    names.join(", ")
+                ),
+            ));
+        }
+    }
+    match snapshot.system.memory_health {
+        crate::model::MemoryHealth::Warning | crate::model::MemoryHealth::Critical => {
+            lines.push(ExplainLine::new(
+                Confidence::Confirmed,
+                format!(
+                    "memory pressure is {} by {}; available {}",
+                    snapshot.system.memory_health.as_str(),
+                    snapshot.system.memory_health_source,
+                    snapshot.system.mem_available
+                ),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(swap) = snapshot.system.swap_used.value() {
+        if swap > 0 {
+            lines.push(ExplainLine::new(
+                Confidence::Likely,
+                format!("that much swap ({swap} bytes) can make the machine feel slow"),
+            ));
+        }
+    }
+    if let Some(ledger) = snapshot.ledger.unattributed.value() {
+        if ledger > 10.0 {
+            lines.push(ExplainLine::new(
+                Confidence::Likely,
+                format!("{ledger:.0}% of CPU is not attributed to a visible process (kernel, interrupts or short-lived work)"),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(ExplainLine::new(
+            Confidence::Unknown,
+            "no single cause is visible in this snapshot; try a longer history window",
+        ));
+    }
+    lines
+}
+
+/// Load `known.txt`: `name | expected path hint | one-line description | source note`.
+pub fn load_glossary(text: &str) -> Vec<(String, String, String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let mut fields = line.split('|').map(str::trim);
+            let name = fields.next()?;
+            let _path_hint = fields.next()?;
+            let description = fields.next()?;
+            let source = fields.next().unwrap_or("unknown source");
+            Some((
+                name.to_owned(),
+                _path_hint.to_owned(),
+                description.to_owned(),
+                source.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 pub fn ledger_lines(ledger: &CpuLedger) -> Vec<String> {
     let line = |label: &str, value: Metric<f32>| match value {
         Metric::Value(v) => format!("{label}: {v:.1}%"),
@@ -210,13 +298,13 @@ pub fn ledger_lines(ledger: &CpuLedger) -> Vec<String> {
 /// A glossary entry is a hint to look, never a safety verdict: process names are spoofable.
 pub fn glossary_note(
     process: &ProcessRecord,
-    entries: &[(String, String, String)],
+    entries: &[(String, String, String, String)],
 ) -> Option<String> {
     let name = process.name.to_ascii_lowercase();
     entries
         .iter()
-        .find(|(known, _, _)| known.to_ascii_lowercase() == name)
-        .map(|(_, description, path_hint)| {
+        .find(|(known, _, _, _)| known.to_ascii_lowercase() == name)
+        .map(|(_, path_hint, description, source)| {
             let path_ok = match &process.path {
                 Metric::Value(path) => path
                     .to_ascii_lowercase()
@@ -228,7 +316,7 @@ pub fn glossary_note(
             } else {
                 " — image path differs from the usual location for this name"
             };
-            format!("{description}{caution}")
+            format!("{description} [{source}]{caution}")
         })
 }
 
@@ -279,6 +367,27 @@ mod tests {
     }
 
     #[test]
+    fn why_slow_uses_confidence_labels_and_says_when_unknown() {
+        let mut s = Snapshot::empty();
+        let lines = why_slow(&s);
+        assert_eq!(lines[0].confidence, Confidence::Unknown);
+        s.system.cpu_total = Metric::Value(91.0);
+        let mut hot = ProcessRecord::new(9, 1, "busy");
+        hot.cpu_pct = Metric::Value(80.0);
+        s.processes.push(hot);
+        let lines = why_slow(&s);
+        assert!(lines[0].text.contains("busy"));
+        assert_eq!(lines[0].confidence, Confidence::Confirmed);
+    }
+
+    #[test]
+    fn glossary_lines_require_a_source_note() {
+        let entries =
+            load_glossary("system | windows\\system32 | OS process | local notes\n# comment\n");
+        assert_eq!(entries[0].3, "local notes");
+    }
+
+    #[test]
     fn ledger_and_glossary_are_honest() {
         let ledger = CpuLedger {
             busy: Metric::Value(40.0),
@@ -290,7 +399,12 @@ mod tests {
         let s = snapshot();
         let note = glossary_note(
             &s.processes[1],
-            &[("child".into(), "a test child".into(), "system32".into())],
+            &[(
+                "child".into(),
+                "system32".into(),
+                "a test child".into(),
+                "test fixture".into(),
+            )],
         );
         assert!(note.unwrap().contains("image path differs"));
     }

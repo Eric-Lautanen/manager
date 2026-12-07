@@ -1,6 +1,9 @@
 //! Config paths, the capped audit log, and small safe output encoders.
 //! No dependency: JSON escaping and CSV neutralisation are hand-written.
 
+pub mod json;
+pub mod snapshot;
+
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};

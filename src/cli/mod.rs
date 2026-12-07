@@ -48,6 +48,7 @@ Global options:
   --sort cpu|mem|name|pid    list sort (default: cpu)
   --filter <text>            match name, path or command line; pid:, user: also work
   --json | --csv             machine-readable output
+  --no-redact                include command lines in a saved snapshot (warning printed)
   --fake-clock <unix secs>   deterministic clock for two-tick sampling
 
 Commands:
@@ -55,6 +56,10 @@ Commands:
   info <pid|name>            full detail for one process
   stats [--ledger] [--history N]   system summary, capability list, own sampler path
   why <pid|name>             ancestry and context (the explain engine)
+  export <csv|json|md|tree> [file]  export the filtered process list
+  slow                       deterministic slow-down rules
+  snapshot save [file]       save a redacted snapshot (default: config/snapshot-<time>.json)
+  snapshot open <file>       open a snapshot read-only and print its summary
   kill <pid|name> [--force] [--tree] [--all] [--dry-run]
   suspend <pid> | resume <pid>
   priority <pid> <level>     nice-like -20..19 (mapped to OS classes)
@@ -77,6 +82,7 @@ struct Options {
     filter: Option<String>,
     json: bool,
     csv: bool,
+    no_redact: bool,
     fake_clock: Option<i64>,
     command: Vec<String>,
 }
@@ -91,6 +97,7 @@ impl Default for Options {
             filter: None,
             json: false,
             csv: false,
+            no_redact: false,
             fake_clock: None,
             command: Vec::new(),
         }
@@ -109,6 +116,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--json" => opts.json = true,
             "--csv" => opts.csv = true,
+            "--no-redact" => opts.no_redact = true,
             "--source" | "--config-dir" | "--top" | "--sort" | "--filter" | "--fake-clock" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| format!("{arg} needs a value"))?;
@@ -213,6 +221,12 @@ fn execute(args: Vec<String>) -> Result<(), String> {
             }
             return Ok(());
         }
+        "snapshot" if opts.command.get(1).is_some_and(|s| s == "open") => {
+            let file = opts.command.get(2).ok_or("snapshot open needs a file")?;
+            let snap = io::snapshot::load(std::path::Path::new(file))?;
+            let caps: Vec<_> = snap.capabilities.iter().copied().collect();
+            return stats(&opts, &snap, &caps, "snapshot");
+        }
         _ => {}
     }
 
@@ -230,6 +244,30 @@ fn execute(args: Vec<String>) -> Result<(), String> {
             let target = opts.command.get(1).ok_or("why needs a pid or name")?;
             let p = resolve(&snap, target)?;
             for line in explain::why_running(&snap, p.id) {
+                println!("[{}] {}", line.confidence, io::json_string(&line.text));
+            }
+            Ok(())
+        }
+        "export" => export(&opts, &snap),
+        "snapshot" => {
+            let sub = opts.command.get(1).map(String::as_str).unwrap_or("save");
+            if sub != "save" {
+                return Err(format!("unknown snapshot command '{sub}'"));
+            }
+            let path = match opts.command.get(2) {
+                Some(p) => std::path::PathBuf::from(p),
+                None => io::config_dir(opts.config_dir.clone())
+                    .join(format!("snapshot-{}.manager.json", snap.taken_at_wall)),
+            };
+            if opts.no_redact {
+                eprintln!("manager: warning — this snapshot contains command lines and may include secrets");
+            }
+            io::snapshot::save(&path, &snap, !opts.no_redact)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        "slow" => {
+            for line in explain::why_slow(&snap) {
                 println!("[{}] {}", line.confidence, io::json_string(&line.text));
             }
             Ok(())
@@ -353,6 +391,82 @@ fn sort_value(p: &crate::model::ProcessRecord, key: &str) -> f64 {
         "name" => 0.0,
         _ => 0.0,
     }
+}
+
+fn export(opts: &Options, snap: &Snapshot) -> Result<(), String> {
+    let format = opts.command.get(1).ok_or("export needs a format")?.as_str();
+    let expression = match opts.filter.as_deref() {
+        Some(spec) if spec.starts_with('@') => {
+            let path = io::config_dir(opts.config_dir.clone()).join("filters.cfg");
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let saved = query::parse_saved_filters(&text)?;
+            Some(saved.get(&spec[1..]).ok_or("unknown saved filter")?.clone())
+        }
+        other => other.map(str::to_owned),
+    };
+    let rows = query::filter(snap, expression.as_deref().unwrap_or(""));
+    let text = match format {
+        "csv" => {
+            let mut out = String::from("pid,start,name,state,cpu_pct,mem_bytes,threads,cpu_time\n");
+            for p in &rows {
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{},{}\n",
+                    p.id.pid,
+                    p.id.start,
+                    io::csv_cell(&p.display_name()),
+                    io::csv_cell(p.state.as_str()),
+                    p.cpu_pct.value().unwrap_or(-1.0),
+                    p.mem.value().unwrap_or(0),
+                    p.threads.value().unwrap_or(0),
+                    p.cpu_time.value().unwrap_or(-1.0),
+                ));
+            }
+            out
+        }
+        "json" => format!(
+            "{}\n",
+            io::json::stringify(&io::snapshot::to_value(snap, !opts.no_redact))
+        ),
+        "md" => {
+            let mut out =
+                String::from("| PID | Name | State | CPU% | Memory |\n|---|---|---|---|---|\n");
+            for p in &rows {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    p.id.pid,
+                    io::csv_cell(&p.display_name()),
+                    p.state.as_str(),
+                    format_metric(p.cpu_pct, 1),
+                    format_bytes(p.mem),
+                ));
+            }
+            out
+        }
+        "tree" => {
+            let mut out = String::new();
+            let tree = query::tree(snap);
+            fn render(nodes: &[query::Node<'_>], out: &mut String) {
+                for node in nodes {
+                    out.push_str(&format!(
+                        "{}{} ({})\n",
+                        "  ".repeat(node.depth),
+                        node.process.display_name(),
+                        node.process.id.pid
+                    ));
+                    render(&node.children, out);
+                }
+            }
+            render(&tree, &mut out);
+            out
+        }
+        other => return Err(format!("unknown export format '{other}'")),
+    };
+    if let Some(path) = opts.command.get(2) {
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+    } else {
+        print!("{text}");
+    }
+    Ok(())
 }
 
 fn list(opts: &Options, snap: &Snapshot) -> Result<(), String> {
@@ -705,6 +819,33 @@ mod tests {
             args.extend(command.iter().map(|s| s.to_string()));
             assert!(execute(args).is_ok(), "{command:?}");
         }
+    }
+
+    #[test]
+    fn snapshot_save_and_open_round_trip() {
+        let dir = std::env::temp_dir().join(format!("manager-snapshot-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("snap.manager.json");
+        let save: Vec<String> = [
+            "--source",
+            "fake:steady",
+            "--fake-clock",
+            "1",
+            "snapshot",
+            "save",
+            file.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let result = execute(save);
+        assert!(result.is_ok(), "snapshot save failed: {result:?}");
+        let open: Vec<String> = ["snapshot", "open", file.to_str().unwrap()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(execute(open).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

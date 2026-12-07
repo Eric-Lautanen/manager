@@ -1,0 +1,14 @@
+# name | expected path hint | one-line description | source note
+# A name is spoofable; a path mismatch is a prompt to look, never a verdict.
+smss.exe | windows\system32 | Windows Session Manager | Microsoft Windows documentation
+csrss.exe | windows\system32 | Windows Client/Server Runtime subsystem | Microsoft Windows documentation
+wininit.exe | windows\system32 | Windows startup application | Microsoft Windows documentation
+winlogon.exe | windows\system32 | Windows logon application | Microsoft Windows documentation
+services.exe | windows\system32 | Windows Service Control Manager | Microsoft Windows documentation
+lsass.exe | windows\system32 | Local Security Authority | Microsoft Windows documentation
+System | windows\system32 | Windows system process | Microsoft Windows documentation
+systemd | /usr/lib/systemd | Linux init and service manager | systemd(1)
+init | /sbin | traditional Unix init process | init(8)
+launchd | /sbin | macOS init and service manager | launchd(8)
+kernel_task | / | macOS kernel accounting task | Apple documentation
+WindowServer | /System/Library | macOS window server | Apple documentation

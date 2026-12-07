@@ -87,6 +87,19 @@ commandments: when we deviate, we say why here.
   out of scope by user direction; port lookup needs per-OS connection tables and is not faked.
   Public beta is therefore gated on the remaining CI/live verification, not claimed at this commit.
 
+## 2026-12-07 — Phase 4 scope
+
+- **Explain depth:** deterministic `why is it slow?` rules (command palette and `manager slow`)
+  and a shipped `samples/known.txt` glossary copied to the config dir on first run with a source
+  note per entry. A path mismatch is phrased as a prompt to look, never a verdict.
+- **Snapshots:** version 1 JSON written by our own parser/serializer, redacting command lines by
+  default (`--no-redact` warns), with `manager snapshot save/open`. Unknown fields are ignored on
+  load. Exports: CSV (formula-neutralised), JSON, Markdown and a text process tree.
+- **Deferred:** startup/services/users/connections tabs, GPU/sensor panels, hybrid topology and
+  the full `--diagnose` command. These need per-OS data sources that are not yet worth the
+  surface area; capabilities are still reported honestly in About and the snapshot file.
+  The updater and packaging remain Phase 5 work, so no beta is published from this commit.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);
