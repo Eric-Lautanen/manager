@@ -12,5 +12,6 @@
 *.icns binary
 *.ttf binary
 *.wxs text eol=crlf
+*.ppm binary
 # /proc fixtures must keep exact bytes; never apply EOL conversion.
 samples/proc/** -text
