@@ -31,7 +31,8 @@ use std::time::Duration;
 
 const ROW_H: f32 = 28.0;
 const TITLE_H: f32 = 34.0;
-const HEADER_Y: f32 = TITLE_H;
+// Leave a quiet gap below the title bar so the header text does not touch its rule.
+const HEADER_Y: f32 = TITLE_H + 13.0;
 const ROW_Y: f32 = HEADER_Y + 26.0; // 172
 const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
 const FOOTER_H: f32 = 26.0;
