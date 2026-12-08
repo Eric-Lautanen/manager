@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — theme contrast
+
+- Medium is now a standard GitHub Dark Dimmed palette (canvas `#22272E`, raised `#2D333B`,
+  softened text `#CDD9E5`, accent `#6CB6FF`) instead of an off-spec blue-slate. Text was dimmed
+  to reduce the halation ("blurry") effect of near-white on dark, and secondary text was lifted
+  so it stays above WCAG AA on selected rows.
+- Dark keeps GitHub Primer Dark but softens body text from `#E6EDF3` to `#C9D1D9` and lifts
+  muted text to `#A0AAB5`; light uses GitHub's muted `#57606A`. All three selection tints are
+  lighter so text on a selected row stays legible.
+- Added `layout::theme::{contrast_ratio, over}` and a test asserting every theme's body and
+  secondary text clears 4.5:1 on the window, raised surfaces and selection, plus a halation
+  guard keeping dark body text in the 7–13:1 band.
+
 ## Unreleased — performance and code quality pass
 
 - Footer buttons are now plain text like the title-bar tabs: no borders or boxes at rest,

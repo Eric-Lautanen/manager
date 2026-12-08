@@ -447,6 +447,39 @@ smoothing cadence, ASCII footer labels, expanded-group indentation and tooltip/c
 - macOS/Linux `cfg` branches that are gated on `test` are type-checked by cross-target clippy
   but not exercised by unit tests.
 
+## 2026-12-08 — standardised dark themes and text contrast
+
+Research: GitHub Primer / Dark Dimmed palettes (primer.style, `projekt0n/github-theme-contrib`,
+`helix-editor/helix` `github_dark_dimmed.toml`, `pygments-styles.org`), WCAG 2.1 AA (4.5:1 body
+text, 3:1 large text) and the dark-mode legibility guidance on halation (light text bleeding
+into dark backgrounds, especially with astigmatism — NN/g, Icons8, Patrick Bushe 2024).
+
+**Diagnosis of the "blurry" medium text**
+- Body text was `#E2E8F0` on `#2A3038` = **12.19:1**. Research recommends softening light text
+  on dark surfaces rather than maximising contrast: very bright text halates and looks fuzzy.
+- Secondary ("muted") text was `#A0AAB8`; on the translucent selection blend it fell to
+  **3.44:1**, below WCAG AA — selected rows genuinely lost legibility.
+- Medium's accent/error on raised surfaces were 4.49 / 4.27:1, marginally failing AA.
+
+**New palettes**
+- **Medium** = GitHub Dark Dimmed surfaces (`#22272E` canvas, `#2D333B` raised, `#444C56` rule),
+  GitHub blue `#6CB6FF`, softened `#CDD9E5` body (10.48:1) and `#A9B5C1` muted (7.20:1 on
+  canvas, 4.65:1 on selection). Syntax hues follow the GitHub Dark Dimmed scale.
+- **Dark** = GitHub Primer Dark kept (`#0D1117`/`#161B22`), body softened `#C9D1D9` (12.26:1),
+  muted lifted to `#A0AAB5` (8.03:1 canvas, 5.54:1 selection).
+- **Light** = GitHub muted `#57606A` and a softer selection, so light is consistent with the
+  same AA test.
+- All three `sel` colours use alpha 56/255 (was 72–80). The highlight remains clearly visible
+  while secondary text keeps its contrast.
+
+**Measured after the change** (window / raised / selected, body and muted): every pair ≥ 4.5:1.
+A `layout::theme` unit test now asserts this and guards against future regressions, plus a
+halation guard keeping dark body text in the 7–13:1 band.
+
+**Trade-off recorded:** medium and dark body text are deliberately *not* the brightest possible
+white/grey. That is intentional (halation), not a loss of contrast — both still exceed AA with
+headroom, and the accent carries emphasis instead of the text brightness.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);
