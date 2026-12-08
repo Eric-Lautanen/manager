@@ -330,6 +330,34 @@ pub struct CpuLedger {
     pub unattributed: Metric<f32>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartupItem {
+    pub name: String,
+    pub enabled: bool,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceItem {
+    pub name: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SystemLists {
+    pub startup: Vec<StartupItem>,
+    pub services: Vec<ServiceItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectionRecord {
+    pub pid: Option<u32>,
+    pub local_port: u16,
+    pub remote: String,
+    pub state: String,
+    pub protocol: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HistoryPoint {
     pub cpu: Metric<f32>,
@@ -349,6 +377,8 @@ pub struct Snapshot {
     pub capabilities: BTreeSet<Capability>,
     pub ledger: CpuLedger,
     pub history: Vec<HistoryPoint>,
+    pub connections: Vec<ConnectionRecord>,
+    pub lists: SystemLists,
     /// Wall time spent in the sampler's last OS read, in microseconds.
     pub own_tick_us: u64,
 }
@@ -369,6 +399,8 @@ impl Snapshot {
                 unattributed: Metric::Unavailable(Unavailable::NotYetSampled),
             },
             history: Vec::new(),
+            connections: Vec::new(),
+            lists: SystemLists::default(),
             own_tick_us: 0,
         }
     }

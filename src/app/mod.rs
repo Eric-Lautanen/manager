@@ -55,6 +55,9 @@ fn key_label(key: Key, mods: Modifiers) -> String {
         Key::PageUp => "PageUp".into(),
         Key::PageDown => "PageDown".into(),
         Key::F(n) => format!("F{n}"),
+        Key::ModifierCtrl => "Ctrl".into(),
+        Key::ModifierAlt => "Alt".into(),
+        Key::ModifierShift => "Shift".into(),
     };
     if mods.ctrl {
         format!("Ctrl+{base}")
@@ -69,6 +72,10 @@ fn key_label(key: Key, mods: Modifiers) -> String {
 enum Tab {
     Processes,
     Performance,
+    Connections,
+    Users,
+    Startup,
+    Services,
 }
 
 impl Tab {
@@ -76,8 +83,48 @@ impl Tab {
         match self {
             Self::Processes => "Processes",
             Self::Performance => "Performance",
+            Self::Connections => "Connections",
+            Self::Users => "Users",
+            Self::Startup => "Startup",
+            Self::Services => "Services",
         }
     }
+
+    fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Performance,
+            2 => Self::Connections,
+            3 => Self::Users,
+            4 => Self::Startup,
+            5 => Self::Services,
+            _ => Self::Processes,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Processes => 0,
+            Self::Performance => 1,
+            Self::Connections => 2,
+            Self::Users => 3,
+            Self::Startup => 4,
+            Self::Services => 5,
+        }
+    }
+}
+
+fn tab_names() -> Vec<(String, bool)> {
+    [
+        Tab::Processes,
+        Tab::Performance,
+        Tab::Connections,
+        Tab::Users,
+        Tab::Startup,
+        Tab::Services,
+    ]
+    .iter()
+    .map(|tab| (tab.name().to_owned(), false))
+    .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +216,13 @@ enum PaletteAction {
     NextSort,
     Quit,
     WhySlow,
+    ToggleLazySort,
+    ConnectionsTab,
+    UsersTab,
+    StartupTab,
+    ServicesTab,
+    ToggleOnlyMine,
+    ToggleHideSystem,
 }
 
 const PALETTE: &[(&str, PaletteAction)] = &[
@@ -178,11 +232,21 @@ const PALETTE: &[(&str, PaletteAction)] = &[
     ("group processes by app", PaletteAction::Apps),
     ("processes tab", PaletteAction::Processes),
     ("performance tab", PaletteAction::Performance),
+    ("connections tab", PaletteAction::ConnectionsTab),
+    ("users tab", PaletteAction::UsersTab),
+    ("startup items tab", PaletteAction::StartupTab),
+    ("services tab", PaletteAction::ServicesTab),
+    ("show only my processes", PaletteAction::ToggleOnlyMine),
+    ("hide system processes", PaletteAction::ToggleHideSystem),
     ("refresh now", PaletteAction::Refresh),
     ("pause / resume updates", PaletteAction::Pause),
     ("next sort column", PaletteAction::NextSort),
     ("help", PaletteAction::Help),
     ("why is the machine slow?", PaletteAction::WhySlow),
+    (
+        "toggle lazy / responsive sort",
+        PaletteAction::ToggleLazySort,
+    ),
     ("quit", PaletteAction::Quit),
 ];
 
@@ -251,11 +315,17 @@ pub struct App {
     tab: Tab,
     sort: SortKey,
     sort_ascending: bool,
+    sort_mode: crate::settings::SortMode,
+    only_my_processes: bool,
+    hide_system: bool,
+    leader: Option<ProcessId>,
+    challenger: Option<(ProcessId, i64)>,
     view_mode: ViewMode,
     selection: Option<ProcessId>,
     search: String,
     search_focus: bool,
     paused: bool,
+    ctrl_held: bool,
     hover_list: bool,
     scroll: f32,
     width: f32,
@@ -271,6 +341,7 @@ pub struct App {
     palette_open: bool,
     palette_query: String,
     palette_index: usize,
+    goto: Option<String>,
     overrides: std::collections::BTreeMap<String, String>,
     source_name: String,
     glossary: Vec<(String, String, String, String)>,
@@ -312,11 +383,7 @@ impl App {
             .unwrap_or_default();
         let settings = Settings::load();
         let session = load_session();
-        let tab = if session.tab == 1 {
-            Tab::Performance
-        } else {
-            Tab::Processes
-        };
+        let tab = Tab::from_index(session.tab);
         let sort = match session.sort {
             1 => SortKey::Memory,
             2 => SortKey::Name,
@@ -332,11 +399,17 @@ impl App {
             tab,
             sort,
             sort_ascending: false,
+            sort_mode: settings.sort_mode,
+            only_my_processes: settings.only_my_processes,
+            hide_system: settings.hide_system,
+            leader: None,
+            challenger: None,
             view_mode: ViewMode::Flat,
             selection: None,
             search: String::new(),
             search_focus: false,
             paused: false,
+            ctrl_held: false,
             hover_list: false,
             scroll: 0.0,
             width: 1280.0,
@@ -352,6 +425,7 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_index: 0,
+            goto: None,
             overrides,
             source_name,
             glossary,
@@ -372,13 +446,35 @@ impl App {
     }
 
     fn rows(&self) -> Vec<RowView<'_>> {
-        let filtered = query::filter(&self.snapshot, &self.search);
+        let me = crate::settings::current_user();
+        let filtered: Vec<_> = query::filter(&self.snapshot, &self.search)
+            .into_iter()
+            .filter(|p| {
+                if self.hide_system && crate::act::is_protected(p) {
+                    return false;
+                }
+                if self.only_my_processes {
+                    return matches!(&p.user, Metric::Value(user) if user.eq_ignore_ascii_case(&me));
+                }
+                true
+            })
+            .collect();
         let ids: std::collections::HashSet<ProcessId> = filtered.iter().map(|p| p.id).collect();
         let mut rows = Vec::new();
         match self.view_mode {
             ViewMode::Flat => {
                 let mut processes = filtered;
                 self.sort_processes(&mut processes);
+                if self.sort_mode == crate::settings::SortMode::Lazy {
+                    if let Some(leader) = self.leader {
+                        if let Some(pos) = processes.iter().position(|p| p.id == leader) {
+                            if pos > 0 {
+                                let pinned = processes.remove(pos);
+                                processes.insert(0, pinned);
+                            }
+                        }
+                    }
+                }
                 for p in processes {
                     rows.push(RowView {
                         process: p,
@@ -447,6 +543,32 @@ impl App {
             }
         }
         rows
+    }
+
+    /// Lazy sort keeps the current leader pinned until a challenger has led for two seconds.
+    fn update_leader(&mut self) {
+        if self.sort_mode != crate::settings::SortMode::Lazy {
+            return;
+        }
+        let top = self.rows().first().map(|r| r.process.id);
+        let Some(top) = top else {
+            self.leader = None;
+            self.challenger = None;
+            return;
+        };
+        if self.leader == Some(top) {
+            self.challenger = None;
+            return;
+        }
+        match self.challenger {
+            Some((id, since)) if id == top => {
+                if self.snapshot.taken_at_wall - since >= 2 {
+                    self.leader = Some(top);
+                    self.challenger = None;
+                }
+            }
+            _ => self.challenger = Some((top, self.snapshot.taken_at_wall)),
+        }
     }
 
     fn sort_processes(&self, processes: &mut [&ProcessRecord]) {
@@ -546,16 +668,16 @@ impl App {
         while let Ok(snap) = self.receiver.try_recv() {
             latest = Some(snap);
         }
-        // Freeze while the pointer is over the list (and while paused) so rows never jump
-        // under the cursor while the user is aiming at one. Ctrl-held freeze is deferred:
-        // the copied event vocabulary has no KeyUp event (editor finding U1).
+        // Freeze while the pointer is over the list, while Ctrl is held (the familiar
+        // Task Manager gesture), or while explicitly paused.
         let mut changed = false;
-        if !self.paused && !self.hover_list {
+        if !self.paused && !self.hover_list && !self.ctrl_held {
             if let Some(snap) = latest {
                 self.snapshot = snap;
                 changed = true;
             }
         }
+        self.update_leader();
         if !self.alert_rules.is_empty() {
             let fired =
                 crate::alert::evaluate(&self.snapshot, &self.alert_rules, &mut self.alert_state);
@@ -641,12 +763,26 @@ impl App {
             PaletteAction::Apps => self.view_mode = ViewMode::Apps,
             PaletteAction::Processes => self.set_tab(Tab::Processes),
             PaletteAction::Performance => self.set_tab(Tab::Performance),
+            PaletteAction::ConnectionsTab => self.set_tab(Tab::Connections),
+            PaletteAction::UsersTab => self.set_tab(Tab::Users),
+            PaletteAction::StartupTab => self.set_tab(Tab::Startup),
+            PaletteAction::ServicesTab => self.set_tab(Tab::Services),
+            PaletteAction::ToggleOnlyMine => self.only_my_processes = !self.only_my_processes,
+            PaletteAction::ToggleHideSystem => self.hide_system = !self.hide_system,
             PaletteAction::Refresh => self
                 .refresh
                 .store(true, std::sync::atomic::Ordering::Relaxed),
             PaletteAction::Pause => self.paused = !self.paused,
             PaletteAction::Help => self.show_help = !self.show_help,
             PaletteAction::WhySlow => self.show_slow = !self.show_slow,
+            PaletteAction::ToggleLazySort => {
+                self.sort_mode = match self.sort_mode {
+                    crate::settings::SortMode::Lazy => crate::settings::SortMode::Responsive,
+                    crate::settings::SortMode::Responsive => crate::settings::SortMode::Lazy,
+                };
+                self.leader = None;
+                self.challenger = None;
+            }
             PaletteAction::NextSort => self.sort = self.sort.next(),
             PaletteAction::Quit => host.quit(),
         }
@@ -688,7 +824,42 @@ impl App {
         });
     }
 
+    fn run_goto(&mut self, text: &str) {
+        let trimmed = text.trim();
+        let pid = if let Ok(port) = trimmed.parse::<u16>() {
+            self.snapshot
+                .connections
+                .iter()
+                .find(|c| c.local_port == port)
+                .and_then(|c| c.pid)
+        } else {
+            trimmed.parse::<u32>().ok()
+        };
+        if let Some(pid) = pid {
+            if let Some(p) = self.snapshot.find_pid(pid) {
+                self.selection = Some(p.id);
+            }
+        }
+        self.goto = None;
+    }
+
     fn on_key(&mut self, key: Key, mods: Modifiers, host: &mut dyn Host) {
+        if self.goto.is_some() {
+            match key {
+                Key::Escape => self.goto = None,
+                Key::Backspace => {
+                    if let Some(text) = self.goto.as_mut() {
+                        text.pop();
+                    }
+                }
+                Key::Enter => {
+                    let text = self.goto.take().unwrap_or_default();
+                    self.run_goto(&text);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.palette_open {
             match key {
                 Key::Escape => {
@@ -761,6 +932,7 @@ impl App {
             return;
         }
         match key {
+            Key::Char('g') if mods.ctrl => self.goto = Some(String::new()),
             Key::Char('k') | Key::Char('p') if mods.ctrl => self.palette_open = true,
             Key::Char('/') | Key::Char('f') if mods.ctrl => self.search_focus = true,
             Key::Char('/') => self.search_focus = true,
@@ -777,6 +949,10 @@ impl App {
             }
             Key::Char('1') if mods.ctrl => self.set_tab(Tab::Processes),
             Key::Char('2') if mods.ctrl => self.set_tab(Tab::Performance),
+            Key::Char('3') if mods.ctrl => self.set_tab(Tab::Connections),
+            Key::Char('4') if mods.ctrl => self.set_tab(Tab::Users),
+            Key::Char('5') if mods.ctrl => self.set_tab(Tab::Startup),
+            Key::Char('6') if mods.ctrl => self.set_tab(Tab::Services),
             Key::Char(']') => {
                 self.sort = self.sort.next();
                 self.sort_ascending = false;
@@ -824,10 +1000,7 @@ impl App {
 
     fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
-        self.session.tab = match tab {
-            Tab::Processes => 0,
-            Tab::Performance => 1,
-        };
+        self.session.tab = tab.index();
         save_session(&self.session);
     }
 
@@ -1032,6 +1205,8 @@ impl App {
             "paused"
         } else if self.hover_list {
             "frozen (hover)"
+        } else if self.ctrl_held {
+            "frozen (Ctrl)"
         } else {
             "live"
         };
@@ -1049,8 +1224,12 @@ impl App {
         } else {
             " · limited view"
         };
+        let sort_mode = match self.sort_mode {
+            crate::settings::SortMode::Lazy => "lazy",
+            crate::settings::SortMode::Responsive => "responsive",
+        };
         let status = format!(
-            "{stream} · {} processes · CPU {} · {} · {}{sort_order}{limited} · F1 help · {} µs/tick",
+            "{stream} · {} processes · CPU {} · {} · {}{sort_order} ({sort_mode}){limited} · F1 help · {} µs/tick",
             self.snapshot.processes.len(),
             format_cpu(self.snapshot.system.cpu_total),
             self.view_mode.name(),
@@ -1084,6 +1263,26 @@ impl App {
     }
 
     fn paint_overlay(&self, canvas: &mut Canvas) {
+        if let Some(text) = &self.goto {
+            let w = 320.0 * self.scale;
+            let h = 44.0 * self.scale;
+            let x = (self.width - w) / 2.0;
+            let y = 60.0 * self.scale;
+            canvas.fill_rect(Rect::new(x, y, w, h), self.theme.bg);
+            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
+            canvas.draw_text(
+                &self.fonts,
+                &format!("go to PID or port: {text}▌"),
+                x + 12.0 * self.scale,
+                y + 28.0 * self.scale,
+                TextSpec {
+                    size: 13.0 * self.scale,
+                    style: FontStyle::Regular,
+                    color: self.theme.fg,
+                },
+            );
+            return;
+        }
         if self.palette_open {
             let w = 420.0 * self.scale;
             let matches = self.palette_matches();
@@ -1352,9 +1551,25 @@ impl Handler for App {
                 self.height = height as f32;
                 self.scale = scale.max(0.5);
             }
-            Event::KeyDown { key, mods } => self.on_key(key, mods, host),
+            Event::KeyDown { key, mods } => {
+                if key == Key::ModifierCtrl {
+                    self.ctrl_held = true;
+                }
+                self.on_key(key, mods, host);
+            }
+            Event::KeyUp { key, .. } => {
+                if key == Key::ModifierCtrl {
+                    self.ctrl_held = false;
+                }
+            }
             Event::Text(text) => {
-                if self.palette_open {
+                if let Some(goto) = self.goto.as_mut() {
+                    for c in text.chars() {
+                        if c.is_ascii_digit() {
+                            goto.push(c);
+                        }
+                    }
+                } else if self.palette_open {
                     for c in text.chars() {
                         if !c.is_control() {
                             self.palette_query.push(c);
@@ -1371,14 +1586,10 @@ impl Handler for App {
             }
             Event::MouseDown { x, y, button } => {
                 if y <= titlebar::HEIGHT * self.scale {
-                    let names: Vec<(String, bool)> = vec![
-                        (Tab::Processes.name().into(), false),
-                        (Tab::Performance.name().into(), false),
-                    ];
+                    let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
                     match titlebar::hit_test(&lay, x, y) {
-                        TitleHit::Tab(0) => self.set_tab(Tab::Processes),
-                        TitleHit::Tab(1) => self.set_tab(Tab::Performance),
+                        TitleHit::Tab(i) => self.set_tab(Tab::from_index(i)),
                         TitleHit::Minimize => host.minimize(),
                         TitleHit::Maximize => host.toggle_maximize(),
                         TitleHit::Close => host.quit(),
@@ -1416,10 +1627,7 @@ impl Handler for App {
             Event::MouseMove { x, y } => {
                 self.hover_list = y > HEADER_Y * self.scale;
                 if y <= titlebar::HEIGHT * self.scale {
-                    let names = vec![
-                        (Tab::Processes.name().to_owned(), false),
-                        (Tab::Performance.name().to_owned(), false),
-                    ];
+                    let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
                     self.hover_title = Some(titlebar::hit_test(&lay, x, y));
                 } else {
@@ -1443,10 +1651,7 @@ impl Handler for App {
             }
             Event::WindowGeometry(g) => {
                 self.session.geometry = Some(g);
-                self.session.tab = match self.tab {
-                    Tab::Processes => 0,
-                    Tab::Performance => 1,
-                };
+                self.session.tab = self.tab.index();
                 save_session(&self.session);
             }
             Event::CloseRequested => host.quit(),
@@ -1460,10 +1665,7 @@ impl Handler for App {
     fn paint(&mut self, canvas: &mut Canvas) {
         canvas.set_clip(None);
         canvas.fill_rect(Rect::new(0.0, 0.0, self.width, self.height), self.theme.bg);
-        let names: Vec<(String, bool)> = vec![
-            (Tab::Processes.name().into(), false),
-            (Tab::Performance.name().into(), false),
-        ];
+        let names = tab_names();
         let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
         titlebar::paint(
             canvas,
@@ -1476,11 +1678,16 @@ impl Handler for App {
         );
         self.paint_summary(canvas);
         self.paint_search(canvas);
-        if self.tab == Tab::Processes {
-            self.paint_header(canvas);
-            self.paint_rows(canvas);
-        } else {
-            self.paint_performance(canvas);
+        match self.tab {
+            Tab::Processes => {
+                self.paint_header(canvas);
+                self.paint_rows(canvas);
+            }
+            Tab::Performance => self.paint_performance(canvas),
+            Tab::Connections => self.paint_connections(canvas),
+            Tab::Users => self.paint_users(canvas),
+            Tab::Startup => self.paint_startup(canvas),
+            Tab::Services => self.paint_services(canvas),
         }
         self.paint_overlay(canvas);
     }
@@ -1490,10 +1697,7 @@ impl Handler for App {
     }
 
     fn title_hit(&self, x: f32, y: f32) -> TitleHit {
-        let names = vec![
-            (Tab::Processes.name().to_owned(), false),
-            (Tab::Performance.name().to_owned(), false),
-        ];
+        let names = tab_names();
         let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
         titlebar::hit_test(&lay, x, y)
     }
@@ -1651,6 +1855,119 @@ impl App {
             y += 14.0 * self.scale;
             self.sparkline(canvas, values, x, y, graph_w, 26.0 * self.scale);
             y += 40.0 * self.scale;
+        }
+    }
+
+    fn paint_connections(&self, canvas: &mut Canvas) {
+        let x = 24.0 * self.scale;
+        let mut y = ROW_Y * self.scale;
+        let spec = TextSpec {
+            size: 12.0 * self.scale,
+            style: FontStyle::Regular,
+            color: self.theme.fg,
+        };
+        if self.snapshot.connections.is_empty() {
+            canvas.draw_text(
+                &self.fonts,
+                "No connection data from this OS or permission level.",
+                x,
+                y,
+                TextSpec {
+                    color: self.theme.muted,
+                    ..spec
+                },
+            );
+            return;
+        }
+        for c in &self.snapshot.connections {
+            let line = format!(
+                "{:<5} {:>6}  {:<12} pid {:>7}  {}",
+                c.protocol,
+                c.local_port,
+                c.state,
+                c.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+                truncate(&c.remote, 40)
+            );
+            canvas.draw_text(&self.fonts, &line, x, y, spec);
+            y += 20.0 * self.scale;
+        }
+    }
+
+    fn paint_users(&self, canvas: &mut Canvas) {
+        let x = 24.0 * self.scale;
+        let mut y = ROW_Y * self.scale;
+        let spec = TextSpec {
+            size: 12.0 * self.scale,
+            style: FontStyle::Regular,
+            color: self.theme.fg,
+        };
+        for group in crate::query::users(&self.snapshot) {
+            let line = format!(
+                "{:<24} {:>4} processes  {:>10}  {:>6.1}% CPU",
+                truncate(&group.user, 24),
+                group.processes.len(),
+                format_bytes(Metric::Value(group.memory)),
+                group.cpu
+            );
+            canvas.draw_text(&self.fonts, &line, x, y, spec);
+            y += 20.0 * self.scale;
+        }
+    }
+
+    fn paint_startup(&self, canvas: &mut Canvas) {
+        let x = 24.0 * self.scale;
+        let mut y = ROW_Y * self.scale;
+        let spec = TextSpec {
+            size: 12.0 * self.scale,
+            style: FontStyle::Regular,
+            color: self.theme.fg,
+        };
+        if self.snapshot.lists.startup.is_empty() {
+            canvas.draw_text(
+                &self.fonts,
+                "No startup entries found or permission denied.",
+                x,
+                y,
+                TextSpec {
+                    color: self.theme.muted,
+                    ..spec
+                },
+            );
+            return;
+        }
+        for item in &self.snapshot.lists.startup {
+            let mark = if item.enabled { "on " } else { "off" };
+            let line = format!("{mark}  {:<32} {}", truncate(&item.name, 32), item.source);
+            canvas.draw_text(&self.fonts, &line, x, y, spec);
+            y += 20.0 * self.scale;
+        }
+    }
+
+    fn paint_services(&self, canvas: &mut Canvas) {
+        let x = 24.0 * self.scale;
+        let mut y = ROW_Y * self.scale;
+        let spec = TextSpec {
+            size: 12.0 * self.scale,
+            style: FontStyle::Regular,
+            color: self.theme.fg,
+        };
+        if self.snapshot.lists.services.is_empty() {
+            canvas.draw_text(
+                &self.fonts,
+                "No service data from this OS or permission level.",
+                x,
+                y,
+                TextSpec {
+                    color: self.theme.muted,
+                    ..spec
+                },
+            );
+            return;
+        }
+        for service in self.snapshot.lists.services.iter().take(200) {
+            let line = format!("{:<40} {}", truncate(&service.name, 40), service.state);
+            canvas.draw_text(&self.fonts, &line, x, y, spec);
+            y += 20.0 * self.scale;
         }
     }
 
@@ -1833,4 +2150,49 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     app.paint(&mut canvas);
     fs::write(out, canvas.to_ppm())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::NullHost;
+    use crate::ui::event::Modifiers;
+
+    fn app() -> App {
+        let snapshot = make_source("fake:steady").unwrap().sample().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(snapshot.clone());
+        App::new(snapshot, Vec::new(), rx, "fake:steady".into())
+    }
+
+    #[test]
+    fn ctrl_hold_state_follows_key_down_and_key_up() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        assert!(!app.ctrl_held);
+        app.on_event(
+            Event::KeyDown {
+                key: Key::ModifierCtrl,
+                mods: Modifiers::default(),
+            },
+            &mut host,
+        );
+        assert!(app.ctrl_held);
+        app.on_tick(&mut host);
+        app.on_event(
+            Event::KeyUp {
+                key: Key::ModifierCtrl,
+                mods: Modifiers::default(),
+            },
+            &mut host,
+        );
+        assert!(!app.ctrl_held);
+    }
+
+    #[test]
+    fn tab_indices_round_trip() {
+        for index in 0..6 {
+            assert_eq!(Tab::from_index(index).index(), index);
+        }
+    }
 }

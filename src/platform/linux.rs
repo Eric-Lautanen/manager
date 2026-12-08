@@ -427,6 +427,7 @@ struct XImage {
 
 // Event types.
 const KEY_PRESS: i32 = 2;
+const KEY_RELEASE: i32 = 3;
 const BUTTON_PRESS: i32 = 4;
 const BUTTON_RELEASE: i32 = 5;
 const MOTION_NOTIFY: i32 = 6;
@@ -1306,6 +1307,10 @@ fn key_of(keysym: c_ulong, mods: Modifiers) -> Option<Key> {
         XK_PAGE_UP => Key::PageUp,
         XK_PAGE_DOWN => Key::PageDown,
         XK_DELETE => Key::Delete,
+        // X11 modifier keysyms: Control_L/R, Shift_L/R, Alt_L/R.
+        0xffe3 | 0xffe4 => Key::ModifierCtrl,
+        0xffe1 | 0xffe2 => Key::ModifierShift,
+        0xffe9 | 0xffea => Key::ModifierAlt,
         k if (XK_F1..XK_F1 + 24).contains(&k) => Key::F((k - XK_F1 + 1) as u8),
         // Shortcut chords only; the `mods` knock on the arm matters, since a
         // plain letter or digit must keep taking the buffer path (its Text).
@@ -1531,6 +1536,26 @@ unsafe fn handle_event(x: *mut X, ev: &XEvent) {
                         }
                     }
                 }
+            }
+        }
+        KEY_RELEASE => {
+            let kev = ev as *const XEvent as *const XKeyEvent;
+            let mut keysym: c_ulong = 0;
+            let mut unused = [0u8; 4];
+            // Release events are not composed: just decode the raw keysym.
+            // SAFETY: borrowed from the copied X11 backend; the event pointer is valid.
+            unsafe {
+                XLookupString(
+                    kev,
+                    unused.as_mut_ptr() as *mut c_char,
+                    unused.len() as i32,
+                    &mut keysym,
+                    null_mut(),
+                );
+            }
+            let mods = mods_of((*kev).state);
+            if let Some(key) = key_of(keysym, mods) {
+                dispatch(x, Event::KeyUp { key, mods });
             }
         }
         BUTTON_PRESS => {

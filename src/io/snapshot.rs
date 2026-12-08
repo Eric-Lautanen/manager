@@ -4,8 +4,8 @@
 
 use super::json::{self, Value};
 use crate::model::{
-    Capability, CpuKind, CpuLedger, ExitedRecord, HistoryPoint, MemoryHealth, Metric, ProcessId,
-    ProcessRecord, ProcessState, Snapshot, Unavailable,
+    Capability, ConnectionRecord, CpuKind, CpuLedger, ExitedRecord, HistoryPoint, MemoryHealth,
+    Metric, ProcessId, ProcessRecord, ProcessState, Snapshot, Unavailable,
 };
 use crate::time::{format_utc, parse_utc};
 use std::fs;
@@ -385,6 +385,60 @@ pub fn to_value(snapshot: &Snapshot, redact: bool) -> Value {
             metric_value(snapshot.ledger.unattributed.map(|v| v as f64)),
         ),
         ("history", history),
+        (
+            "startup",
+            Value::Arr(
+                snapshot
+                    .lists
+                    .startup
+                    .iter()
+                    .map(|s| {
+                        json::object(vec![
+                            ("name", json::string(s.name.clone())),
+                            ("enabled", Value::Bool(s.enabled)),
+                            ("source", json::string(s.source.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "services",
+            Value::Arr(
+                snapshot
+                    .lists
+                    .services
+                    .iter()
+                    .map(|s| {
+                        json::object(vec![
+                            ("name", json::string(s.name.clone())),
+                            ("state", json::string(s.state.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "connections",
+            Value::Arr(
+                snapshot
+                    .connections
+                    .iter()
+                    .map(|c| {
+                        json::object(vec![
+                            (
+                                "pid",
+                                c.pid.map(|p| json::num(p as f64)).unwrap_or(Value::Null),
+                            ),
+                            ("port", json::num(c.local_port as f64)),
+                            ("remote", json::string(c.remote.clone())),
+                            ("state", json::string(c.state.clone())),
+                            ("protocol", json::string(c.protocol.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
     ])
 }
 
@@ -513,6 +567,60 @@ pub fn from_value(v: &Value) -> Result<Snapshot, String> {
                     mem_used: read_metric(h.get("mem")).map(|v| v as u64),
                     disk_read: read_metric(h.get("disk")),
                     net_rx: read_metric(h.get("net")),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    snap.lists.startup = v
+        .get("startup")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    Some(crate::model::StartupItem {
+                        name: s.get("name")?.as_str()?.to_owned(),
+                        enabled: s.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                        source: s
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    snap.lists.services = v
+        .get("services")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    Some(crate::model::ServiceItem {
+                        name: s.get("name")?.as_str()?.to_owned(),
+                        state: s
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    snap.connections = v
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    Some(ConnectionRecord {
+                        pid: c.get("pid").and_then(Value::as_f64).map(|p| p as u32),
+                        local_port: c.get("port")?.as_f64()? as u16,
+                        remote: c.get("remote")?.as_str()?.to_owned(),
+                        state: c.get("state")?.as_str()?.to_owned(),
+                        protocol: c.get("protocol")?.as_str()?.to_owned(),
+                    })
                 })
                 .collect()
         })

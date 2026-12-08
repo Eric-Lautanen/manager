@@ -25,6 +25,9 @@ pub enum Key {
     PageUp,
     PageDown,
     F(u8),
+    ModifierCtrl,
+    ModifierAlt,
+    ModifierShift,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +85,11 @@ pub enum Event {
         scale: f32,
     },
     KeyDown {
+        key: Key,
+        mods: Modifiers,
+    },
+    /// Key release. Needed for held-modifier gestures (Ctrl-to-freeze, Shift+click).
+    KeyUp {
         key: Key,
         mods: Modifiers,
     },

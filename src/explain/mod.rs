@@ -47,6 +47,7 @@ pub struct AncestryStep {
     pub id: ProcessId,
     pub name: String,
     pub relation: String,
+    pub confidence: Confidence,
 }
 
 /// Walk parent links, accepting a parent only when its start time is earlier than the child's.
@@ -61,6 +62,7 @@ pub fn ancestry(snapshot: &Snapshot, id: ProcessId) -> Vec<AncestryStep> {
                 id: current,
                 name: process.display_name(),
                 relation: "root of the known tree".into(),
+                confidence: Confidence::Confirmed,
             });
             break;
         };
@@ -69,14 +71,29 @@ pub fn ancestry(snapshot: &Snapshot, id: ProcessId) -> Vec<AncestryStep> {
                 id: current,
                 name: process.display_name(),
                 relation: format!("parent pid {parent_pid} has exited or is hidden"),
+                confidence: Confidence::Unknown,
             });
             break;
         };
+        // A start time of 0 means the OS refused to tell us. Never claim a recycled PID
+        // from an unknown start time: that would be a false verdict.
+        if parent.start <= 0 || process.start <= 0 {
+            out.push(AncestryStep {
+                id: current,
+                name: process.display_name(),
+                relation: format!(
+                    "reported parent pid {parent_pid} — start time unavailable, ancestry unverified"
+                ),
+                confidence: Confidence::Unknown,
+            });
+            break;
+        }
         if parent.start >= process.start || seen.contains(&parent.id) {
             out.push(AncestryStep {
                 id: current,
                 name: process.display_name(),
                 relation: format!("reported parent pid {parent_pid} was recycled or forms a cycle"),
+                confidence: Confidence::Confirmed,
             });
             break;
         }
@@ -84,6 +101,7 @@ pub fn ancestry(snapshot: &Snapshot, id: ProcessId) -> Vec<AncestryStep> {
             id: current,
             name: process.display_name(),
             relation: format!("child of {}", sanitize(&parent.name, 128)),
+            confidence: Confidence::Confirmed,
         });
         seen.push(parent.id);
         current = parent.id;
@@ -102,7 +120,7 @@ pub fn why_running(snapshot: &Snapshot, id: ProcessId) -> Vec<ExplainLine> {
     let mut lines = Vec::new();
     for step in ancestry(snapshot, id) {
         lines.push(ExplainLine::new(
-            Confidence::Confirmed,
+            step.confidence,
             format!("{} — {}", step.name, step.relation),
         ));
     }
@@ -346,6 +364,15 @@ mod tests {
         s.processes[0].start = 300;
         let steps = ancestry(&s, ProcessId::new(42, 200));
         assert!(steps[0].relation.contains("recycled"));
+    }
+
+    #[test]
+    fn unknown_start_time_is_not_a_recycled_pid_verdict() {
+        let mut s = snapshot();
+        s.processes[0].start = 0;
+        let steps = ancestry(&s, ProcessId::new(42, 200));
+        assert!(steps[0].relation.contains("start time unavailable"));
+        assert_eq!(steps[0].confidence, Confidence::Unknown);
     }
 
     #[test]

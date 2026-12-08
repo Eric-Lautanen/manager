@@ -60,6 +60,7 @@ pub struct Sampler<S: Source, C: Clock> {
     previous: Option<Snapshot>,
     history: Ring<Snapshot>,
     exited: Vec<ExitedRecord>,
+    tick_count: u64,
 }
 
 impl<S: Source, C: Clock> Sampler<S, C> {
@@ -70,6 +71,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
             previous: None,
             history: Ring::new(HISTORY_CAPACITY),
             exited: Vec::new(),
+            tick_count: 0,
         }
     }
 
@@ -199,6 +201,12 @@ impl<S: Source, C: Clock> Sampler<S, C> {
     }
 
     fn remember(&mut self, snap: &mut Snapshot) {
+        // Startup/services change slowly: refresh every 20 ticks (about 10 s) and only for
+        // real OS sources, keeping scripted scenarios deterministic.
+        if !self.source.name().starts_with("fake") && self.tick_count.is_multiple_of(20) {
+            snap.lists = crate::sys::system_lists::collect();
+        }
+        self.tick_count += 1;
         let mut points: Vec<HistoryPoint> = self
             .history
             .iter()

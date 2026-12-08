@@ -99,6 +99,7 @@ pub const SECTIONS: &[Section] = &[
             Binding::key("/", "focus the filter box", plain(Key::Char('/'))),
             Binding::prose("arrows", "move the selection"),
             Binding::key("Space", "pause / resume updates", plain(Key::Char(' '))),
+            Binding::prose("hold Ctrl", "freeze updates while aiming at a row"),
             Binding::key("Enter / i", "toggle the detail pane", plain(Key::Enter)),
             Binding::key("w", "why is this running?", plain(Key::Char('w'))),
             Binding::key("s", "suspend / resume", plain(Key::Char('s'))),
@@ -121,7 +122,10 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Views",
         items: &[
-            Binding::prose("Ctrl+1 / Ctrl+2", "processes / performance tab"),
+            Binding::prose(
+                "Ctrl+1..6",
+                "processes / performance / connections / users / startup / services",
+            ),
             Binding::key("Ctrl+T", "light / dark theme", ctrl('t')),
             Binding::prose("wheel", "scroll the process list"),
         ],
@@ -130,6 +134,7 @@ pub const SECTIONS: &[Section] = &[
         title: "App",
         items: &[
             Binding::prose("Ctrl+K / Ctrl+P", "command palette"),
+            Binding::prose("Ctrl+G", "go to PID or listening port"),
             Binding::key("F1", "this help", plain(Key::F(1))),
             Binding::prose("F2", "about: source, capabilities, sampler cost"),
             Binding::key("F5", "refresh now", plain(Key::F(5))),

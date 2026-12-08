@@ -130,6 +130,28 @@ commandments: when we deviate, we say why here.
 - **Screenshots:** `tools/screenshot.ps1` captures only the manager window (it forces the window
   on top for the capture). One clean capture is kept at `screenshots/manager-window.png`.
 
+## 2026-12-07 — Gap-filling round
+
+- **Ctrl-held freeze:** added a real `KeyUp` event to the shared vocabulary and all three
+  backends; `Ctrl` now freezes the list like Task Manager. Verified with injected events in a
+  unit test (synthetic OS-level Ctrl was unreliable because focus belongs to the desktop app).
+- **Stable sort:** `sort_mode = lazy|responsive` in `manager.cfg`. Lazy keeps the current leader
+  pinned until a challenger has led for two seconds; toggled from the command palette and shown
+  in the status line. Added `]`, `[` and `r` controls.
+- **Find by port:** `ConnectionRecord` in the snapshot, `GetExtendedTcpTable` on Windows and a
+  scripted fake scenario for tests/goldens. `taskr port <n>` prints the owner and its ancestry;
+  `Ctrl+G` opens a go-to PID/port prompt. Connection data is collected on demand by the OS
+  source, not faked on platforms without it.
+- **Extra tabs:** Connections, Users, Startup and Services are read-only. Startup folders and
+  fixed-argument service commands (`sc`, `systemctl`, `launchctl`) are sampled every 20 ticks.
+- **View toggles:** `only_my_processes` and `hide_system` settings, toggled from the palette.
+- **Ancestry honesty:** an unavailable start time is no longer a "recycled PID" verdict; it is
+  labelled `unknown` with an explicit "start time unavailable" note. Tree building keeps such
+  processes in the hierarchy.
+- **Still deferred:** on-disk recorder/scrubber, auto-updater, accessibility tree, elevation,
+  CPU affinity/efficiency mode, deep per-process detail (threads/handles/modules), and column
+  chooser. These are large, OS-specific, or explicitly out of scope by user direction.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

@@ -501,6 +501,10 @@ fn key_of(code: u64) -> Option<Key> {
         VK_UP => Key::Up,
         VK_PAGE_UP => Key::PageUp,
         VK_PAGE_DOWN => Key::PageDown,
+        // kVK_Command / Shift / Option / Control (modifiers).
+        0x37 | 0x3b => Key::ModifierCtrl,
+        0x38 => Key::ModifierShift,
+        0x3a => Key::ModifierAlt,
         c if FKEYS.contains(&c) => {
             Key::F(FKEYS.iter().position(|&k| k == c).unwrap_or(0) as u8 + 1)
         }
@@ -729,6 +733,7 @@ unsafe extern "C" fn view_key_down(_: Id, _: Sel, ev: Id) {
         dispatch(Event::KeyDown { key, mods });
         return;
     }
+
     let chars = msg::<Id>(ev, sel("characters"));
     if chars.is_null() {
         return;
@@ -744,6 +749,13 @@ unsafe extern "C" fn view_key_down(_: Id, _: Sel, ev: Id) {
                 dispatch(Event::Text(text));
             }
         }
+    }
+}
+
+unsafe extern "C" fn view_key_up(_: Id, _: Sel, ev: Id) {
+    let mods = mods_of(msg::<u64>(ev, sel("modifierFlags")));
+    if let Some(key) = key_of(msg::<u64>(ev, sel("keyCode"))) {
+        dispatch(Event::KeyUp { key, mods });
     }
 }
 
@@ -1216,6 +1228,11 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
                 MethodDef {
                     name: "keyDown:",
                     imp: tr!(view_key_down, unsafe extern "C" fn(Id, Sel, Id)),
+                    types: "v@:@",
+                },
+                MethodDef {
+                    name: "keyUp:",
+                    imp: tr!(view_key_up, unsafe extern "C" fn(Id, Sel, Id)),
                     types: "v@:@",
                 },
                 MethodDef {

@@ -22,6 +22,7 @@ manager kill <pid> --dry-run
 manager suspend <pid>
 manager priority <pid> 10
 manager tame <pid> 10 60
+manager port 5432
 manager snapshot save
 manager export tree
 manager --source fake:churn --fake-clock 1765123200 list
@@ -45,6 +46,7 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `/` | focus the filter box |
 | `arrows` | move the selection |
 | `Space` | pause / resume updates |
+| `hold Ctrl` | freeze updates while aiming at a row |
 | `Enter / i` | toggle the detail pane |
 | `w` | why is this running? |
 | `s` | suspend / resume |
@@ -55,10 +57,11 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `] / [` | next / previous sort column |
 | `r` | reverse the current sort |
 | `t` | cycle flat / tree / apps view |
-| `Ctrl+1 / Ctrl+2` | processes / performance tab |
+| `Ctrl+1..6` | processes / performance / connections / users / startup / services |
 | `Ctrl+T` | light / dark theme |
 | `wheel` | scroll the process list |
 | `Ctrl+K / Ctrl+P` | command palette |
+| `Ctrl+G` | go to PID or listening port |
 | `F1` | this help |
 | `F2` | about: source, capabilities, sampler cost |
 | `F5` | refresh now |

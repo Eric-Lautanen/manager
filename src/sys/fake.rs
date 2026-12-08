@@ -2,8 +2,9 @@
 //! real data source in the GUI.
 
 use crate::model::{
-    Capability, CoreRecord, CpuKind, CpuLedger, ExitedRecord, MemoryHealth, Metric, ProcessId,
-    ProcessRecord, ProcessState, Snapshot, SystemRecord, Unavailable,
+    Capability, ConnectionRecord, CoreRecord, CpuKind, CpuLedger, ExitedRecord, MemoryHealth,
+    Metric, ProcessId, ProcessRecord, ProcessState, ServiceItem, Snapshot, StartupItem,
+    SystemLists, SystemRecord, Unavailable,
 };
 use crate::sys::{Source, SourceError};
 use std::collections::BTreeSet;
@@ -73,6 +74,7 @@ impl Source for FakeSource {
         snap.capabilities.insert(Capability::Network);
         snap.capabilities.insert(Capability::CommandLine);
         snap.capabilities.insert(Capability::Owner);
+        snap.capabilities.insert(Capability::Connections);
 
         let system_user = 100.0 + t as f64 * 2.0;
         let system_kernel = 40.0 + t as f64;
@@ -185,7 +187,34 @@ impl Source for FakeSource {
             }
         }
         snap.processes = processes;
+        snap.connections = vec![
+            ConnectionRecord {
+                pid: Some(100),
+                local_port: 5432,
+                remote: "0.0.0.0:5432".into(),
+                state: "listen".into(),
+                protocol: "tcp".into(),
+            },
+            ConnectionRecord {
+                pid: Some(200),
+                local_port: 443,
+                remote: "93.184.216.34:443".into(),
+                state: "established".into(),
+                protocol: "tcp".into(),
+            },
+        ];
         snap.system.process_count = Metric::Value(snap.processes.len());
+        snap.lists = SystemLists {
+            startup: vec![StartupItem {
+                name: "demo-agent".into(),
+                enabled: true,
+                source: "fake".into(),
+            }],
+            services: vec![ServiceItem {
+                name: "demo-service".into(),
+                state: "running".into(),
+            }],
+        };
         let busy = total_cpu as f32;
         let attributed = snap
             .processes
@@ -214,6 +243,7 @@ impl Source for FakeSource {
             Capability::Network,
             Capability::CommandLine,
             Capability::Owner,
+            Capability::Connections,
         ] {
             caps.insert(cap);
         }

@@ -12,6 +12,12 @@ pub enum CpuConvention {
     Core,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMode {
+    Responsive,
+    Lazy,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Register a per-user autostart entry with the OS.
@@ -20,6 +26,9 @@ pub struct Settings {
     pub start_minimized: bool,
     pub refresh_ms: u64,
     pub cpu_convention: CpuConvention,
+    pub sort_mode: SortMode,
+    pub only_my_processes: bool,
+    pub hide_system: bool,
     unknown: BTreeMap<String, String>,
 }
 
@@ -30,9 +39,19 @@ impl Default for Settings {
             start_minimized: false,
             refresh_ms: 500,
             cpu_convention: CpuConvention::Machine,
+            sort_mode: SortMode::Responsive,
+            only_my_processes: false,
+            hide_system: false,
             unknown: BTreeMap::new(),
         }
     }
+}
+
+/// Best-effort current user name for the "only my processes" toggle.
+pub fn current_user() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default()
 }
 
 fn path() -> PathBuf {
@@ -70,6 +89,17 @@ impl Settings {
                         CpuConvention::Machine
                     }
                 }
+                "sort_mode" => {
+                    s.sort_mode = if value.eq_ignore_ascii_case("lazy") {
+                        SortMode::Lazy
+                    } else {
+                        SortMode::Responsive
+                    }
+                }
+                "only_my_processes" => {
+                    s.only_my_processes = value.eq_ignore_ascii_case("true") || value == "1"
+                }
+                "hide_system" => s.hide_system = value.eq_ignore_ascii_case("true") || value == "1",
                 _ => {
                     s.unknown.insert(key.to_owned(), value.to_owned());
                 }
@@ -83,14 +113,20 @@ impl Settings {
         let dir = config.parent().unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(dir)?;
         let mut text = format!(
-            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\n",
+            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\n",
             self.launch_at_login,
             self.start_minimized,
             self.refresh_ms,
             match self.cpu_convention {
                 CpuConvention::Machine => "machine",
                 CpuConvention::Core => "core",
-            }
+            },
+            match self.sort_mode {
+                SortMode::Responsive => "responsive",
+                SortMode::Lazy => "lazy",
+            },
+            self.only_my_processes,
+            self.hide_system,
         );
         for (key, value) in &self.unknown {
             text.push_str(&format!("{key} = {value}\n"));
@@ -124,6 +160,25 @@ impl Settings {
                     "core" => CpuConvention::Core,
                     _ => return Err("cpu_convention must be machine or core".into()),
                 };
+            }
+            "sort_mode" => {
+                self.sort_mode = match value {
+                    "responsive" => SortMode::Responsive,
+                    "lazy" => SortMode::Lazy,
+                    _ => return Err("sort_mode must be responsive or lazy".into()),
+                };
+            }
+            "only_my_processes" | "hide_system" => {
+                let on = match value {
+                    "true" | "1" | "on" => true,
+                    "false" | "0" | "off" => false,
+                    _ => return Err(format!("{key} must be true or false")),
+                };
+                if key == "only_my_processes" {
+                    self.only_my_processes = on;
+                } else {
+                    self.hide_system = on;
+                }
             }
             _ => {
                 self.unknown.insert(key.to_owned(), value.to_owned());

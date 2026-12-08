@@ -285,6 +285,8 @@ mod ffi {
     pub const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     pub const WM_NCMOUSEMOVE: u32 = 0x00A0;
     pub const WM_KEYDOWN: u32 = 0x0100;
+    pub const WM_KEYUP: u32 = 0x0101;
+    pub const WM_SYSKEYUP: u32 = 0x0105;
     pub const WM_CHAR: u32 = 0x0102;
     pub const WM_SYSKEYDOWN: u32 = 0x0104;
     pub const WM_SETCURSOR: u32 = 0x0020;
@@ -1600,6 +1602,9 @@ fn map_key(vk: u32, mods: Modifiers) -> Option<Key> {
         VK_RIGHT => Key::Right,
         VK_DOWN => Key::Down,
         VK_DELETE => Key::Delete,
+        v if v == VK_CONTROL as u32 => Key::ModifierCtrl,
+        v if v == VK_MENU as u32 => Key::ModifierAlt,
+        v if v == VK_SHIFT as u32 => Key::ModifierShift,
         VK_F1..=VK_F12 => Key::F((vk - VK_F1 + 1) as u8),
         // Shortcut chords only; plain typing arrives via WM_CHAR as Event::Text.
         0x30..=0x39 | 0x41..=0x5A if mods.ctrl || mods.alt => {
@@ -2199,6 +2204,13 @@ unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) 
                 }
             }
             def_window_proc_w(hwnd, msg, wp, lp)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let mods = modifiers();
+            if let Some(key) = map_key(wp as u32, mods) {
+                dispatch(st, hwnd, Event::KeyUp { key, mods });
+            }
+            0
         }
         WM_CHAR => {
             let unit = wp as u16;

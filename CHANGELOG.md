@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — gap-filling round
+
+- Real KeyUp events and Ctrl-held list freeze; lazy/responsive sort with hysteresis.
+- Find-by-port with Windows connection tables, `taskr port`, and Ctrl+G go-to prompt.
+- Read-only Connections, Users, Startup and Services tabs.
+- Only-my-processes and hide-system toggles; honest ancestry when start times are unavailable.
+
 ## Unreleased — debug round
 
 - Fixed window repaints so live sampler snapshots reach the screen.

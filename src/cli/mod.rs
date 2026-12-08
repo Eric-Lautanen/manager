@@ -59,6 +59,7 @@ Commands:
   why <pid|name>             ancestry and context (the explain engine)
   export <csv|json|md|tree> [file]  export the filtered process list
   slow                       deterministic slow-down rules
+  port <n>                   who owns this local port (with ancestry)
   alerts [check]             list alert rules / evaluate them once
   snapshot save [file]       save a redacted snapshot (default: config/snapshot-<time>.json)
   snapshot open <file>       open a snapshot read-only and print its summary
@@ -236,6 +237,9 @@ fn execute(args: Vec<String>) -> Result<(), String> {
                 println!("start_minimized = {}", settings.start_minimized);
                 println!("refresh_ms = {}", settings.refresh_ms);
                 println!("cpu_convention = {:?}", settings.cpu_convention);
+                println!("sort_mode = {:?}", settings.sort_mode);
+                println!("only_my_processes = {}", settings.only_my_processes);
+                println!("hide_system = {}", settings.hide_system);
             }
             return Ok(());
         }
@@ -306,6 +310,36 @@ fn execute(args: Vec<String>) -> Result<(), String> {
             }
             io::snapshot::save(&path, &snap, !opts.no_redact)?;
             println!("{}", path.display());
+            Ok(())
+        }
+        "port" => {
+            let port: u16 = opts
+                .command
+                .get(1)
+                .ok_or("port needs a number")?
+                .parse()
+                .map_err(|_| "port must be 0-65535")?;
+            let found: Vec<_> = snap
+                .connections
+                .iter()
+                .filter(|c| c.local_port == port)
+                .collect();
+            if found.is_empty() {
+                println!("no connection on port {port} in this snapshot");
+            }
+            for conn in found {
+                println!(
+                    "{} {} {} pid {:?} {}",
+                    conn.protocol, conn.local_port, conn.state, conn.pid, conn.remote
+                );
+                if let Some(pid) = conn.pid {
+                    if let Some(p) = snap.find_pid(pid) {
+                        for line in explain::why_running(&snap, p.id) {
+                            println!("[{}] {}", line.confidence, io::json_string(&line.text));
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         "slow" => {

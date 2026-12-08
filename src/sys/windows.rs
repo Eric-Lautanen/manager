@@ -204,6 +204,108 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
+/// Owning PIDs for TCP sockets, from `GetExtendedTcpTable`. No packet capture and no
+/// elevation: Windows reports the owner in the table itself.
+pub fn connections() -> Vec<crate::model::ConnectionRecord> {
+    use std::ffi::c_void;
+    use std::net::Ipv4Addr;
+
+    #[repr(C)]
+    struct Row {
+        state: u32,
+        local_addr: u32,
+        local_port: u32,
+        remote_addr: u32,
+        remote_port: u32,
+        owner_pid: u32,
+    }
+    #[repr(C)]
+    struct Table {
+        count: u32,
+        first: Row,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            table: *mut c_void,
+            size: *mut u32,
+            order: i32,
+            af: u32,
+            class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    fn state_name(state: u32) -> &'static str {
+        match state {
+            1 => "closed",
+            2 => "listen",
+            3 => "syn-sent",
+            4 => "syn-received",
+            5 => "established",
+            6 => "fin-wait-1",
+            7 => "fin-wait-2",
+            8 => "close-wait",
+            9 => "last-ack",
+            10 => "time-wait",
+            11 => "delete-pending",
+            _ => "unknown",
+        }
+    }
+
+    // SAFETY: the first call only asks for a size. The aligned buffer is live for the second
+    // call and for the parsed slice; rows are walked by the count the OS reported. No pointer
+    // escapes and every integer is copied out by value.
+    unsafe {
+        let mut size = 0u32;
+        let rc = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return Vec::new();
+        }
+        let mut words = vec![0u64; (size as usize).div_ceil(8)];
+        let mut actual = (words.len() * 8) as u32;
+        let rc = GetExtendedTcpTable(
+            words.as_mut_ptr() as *mut c_void,
+            &mut actual,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if rc != 0 || actual < std::mem::size_of::<Table>() as u32 {
+            return Vec::new();
+        }
+        let table = &*(words.as_ptr() as *const Table);
+        let rows =
+            std::slice::from_raw_parts(std::ptr::addr_of!(table.first), table.count as usize);
+        rows.iter()
+            .map(|row| {
+                let port = (row.local_port & 0xffff) as u16;
+                let remote_ip = Ipv4Addr::from(u32::from_be(row.remote_addr));
+                let remote_port = ((row.remote_port & 0xffff) as u16).swap_bytes();
+                crate::model::ConnectionRecord {
+                    pid: (row.owner_pid != 0).then_some(row.owner_pid),
+                    local_port: port.swap_bytes(),
+                    remote: format!("{remote_ip}:{remote_port}"),
+                    state: state_name(row.state).to_owned(),
+                    protocol: "tcp".into(),
+                }
+            })
+            .collect()
+    }
+}
+
 impl Default for WindowsSource {
     fn default() -> Self {
         Self::new()
@@ -305,6 +407,7 @@ impl Source for WindowsSource {
                 CloseHandle(snapshot);
             }
         }
+        snap.connections = connections();
         snap.system.process_count = Metric::Value(snap.processes.len());
         snap.system.cpu_total = Metric::Unavailable(Unavailable::NotYetSampled);
         snap.ledger.busy = Metric::Unavailable(Unavailable::NotYetSampled);
@@ -319,6 +422,7 @@ impl Source for WindowsSource {
             Capability::Memory,
             Capability::Owner,
             Capability::Windows,
+            Capability::Connections,
             Capability::Suspend,
         ]
         .into_iter()

@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod fake;
 pub mod parse;
+pub mod system_lists;
 
 use crate::model::{Capability, Snapshot};
 use crate::time::{Clock, SystemClock};

@@ -33,9 +33,9 @@ pub fn tree(snapshot: &Snapshot) -> Vec<Node<'_>> {
     // recycled, and a broken link must not make a process disappear from the tree.
     let valid_parent = |p: &ProcessRecord| -> Option<u32> {
         p.parent_pid.filter(|pid| {
-            by_pid
-                .get(pid)
-                .is_some_and(|parent| parent.start < p.start && parent.id != p.id)
+            by_pid.get(pid).is_some_and(|parent| {
+                parent.id != p.id && (parent.start <= 0 || p.start <= 0 || parent.start < p.start)
+            })
         })
     };
     let mut children: BTreeMap<u32, Vec<&ProcessRecord>> = BTreeMap::new();
@@ -54,8 +54,8 @@ pub fn tree(snapshot: &Snapshot) -> Vec<Node<'_>> {
             let Some(parent) = by_pid.get(&pid) else {
                 return true;
             };
-            // A self-parent is a root marker, not a cycle; check it before the cycle guard.
-            if parent.start >= p.start || parent.id == p.id {
+            // A self-parent or an unknown start time is a root marker, not a cycle.
+            if parent.start <= 0 || p.start <= 0 || parent.start >= p.start || parent.id == p.id {
                 return true;
             }
             if !seen.insert(pid) {
@@ -95,6 +95,55 @@ pub fn tree(snapshot: &Snapshot) -> Vec<Node<'_>> {
         .into_iter()
         .map(|p| build(p, &children, 0, &mut seen))
         .collect()
+}
+
+#[derive(Debug)]
+pub struct UserGroup<'a> {
+    pub user: String,
+    pub processes: Vec<&'a ProcessRecord>,
+    pub memory: u64,
+    pub cpu: f32,
+    pub unknown_user: bool,
+}
+
+/// Group the live process list by OS user. An unavailable owner is shown as a separate
+/// "unknown" row rather than being silently folded into one real user.
+pub fn users(snapshot: &Snapshot) -> Vec<UserGroup<'_>> {
+    let mut groups: BTreeMap<String, Vec<&ProcessRecord>> = BTreeMap::new();
+    let mut unknown = Vec::new();
+    for p in &snapshot.processes {
+        match &p.user {
+            Metric::Value(user) => groups.entry(user.clone()).or_default().push(p),
+            Metric::Unavailable(_) => unknown.push(p),
+        }
+    }
+    let mut out: Vec<UserGroup<'_>> = groups
+        .into_iter()
+        .map(|(user, processes)| {
+            let memory = processes.iter().filter_map(|p| p.mem.value()).sum();
+            let cpu = processes.iter().filter_map(|p| p.cpu_pct.value()).sum();
+            UserGroup {
+                user,
+                processes,
+                memory,
+                cpu,
+                unknown_user: false,
+            }
+        })
+        .collect();
+    if !unknown.is_empty() {
+        let memory = unknown.iter().filter_map(|p| p.mem.value()).sum();
+        let cpu = unknown.iter().filter_map(|p| p.cpu_pct.value()).sum();
+        out.push(UserGroup {
+            user: "unknown owner".into(),
+            processes: unknown,
+            memory,
+            cpu,
+            unknown_user: true,
+        });
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(g.memory));
+    out
 }
 
 #[derive(Debug)]
@@ -307,6 +356,18 @@ mod tests {
             .iter()
             .any(|g| g.name == "browser" && g.members.len() == 2));
         assert!(groups.iter().all(|g| !g.heuristic)); // fake source supplies app families
+    }
+
+    #[test]
+    fn users_group_by_owner_and_keep_unknown_separate() {
+        let mut s = snapshot();
+        assert_eq!(users(&s).len(), 1);
+        s.processes[1].user = Metric::Unavailable(crate::model::Unavailable::AccessDenied);
+        let groups = users(&s);
+        assert_eq!(groups.len(), 2);
+        assert!(groups
+            .iter()
+            .any(|g| g.unknown_user && g.processes.len() == 1));
     }
 
     #[test]
