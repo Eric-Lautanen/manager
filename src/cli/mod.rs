@@ -451,7 +451,8 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                 ("export", vec!["<csv|json|md|tree>", "[file]"]),
                 ("slow", vec![]),
                 ("port", vec!["<port>"]),
-                ("alerts", vec!["[check]"]),
+                ("alerts", vec!["[list|add|remove|explain|check]"]),
+                ("notify", vec!["<message>"]),
                 ("snapshot", vec!["<save|open|list|show>", "[file]"]),
                 (
                     "kill",
@@ -517,6 +518,29 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                     jstring("Machine output goes to stdout; errors go to stderr as JSON when --json is set."),
                 ),
             ]));
+            return Ok(());
+        }
+        "alerts" if !opts.command.get(1).is_some_and(|s| s == "check") => {
+            return alerts_command(&opts);
+        }
+        "notify" => {
+            let message = opts.command[1..].join(" ").trim().to_owned();
+            if message.is_empty() {
+                return Err(CliError::usage("notify needs a message"));
+            }
+            alert::notify(&message);
+            if opts.json {
+                print_json(&io::json::object(vec![
+                    ("ok", jbool(true)),
+                    ("message", jstring(crate::model::sanitize(&message, 512))),
+                    (
+                        "delivery",
+                        jstring("best-effort; native toast delivery is OS-dependent"),
+                    ),
+                ]));
+            } else {
+                println!("{message}");
+            }
             return Ok(());
         }
         "snapshot" if opts.command.get(1).is_some_and(|s| s == "list") => {
@@ -599,6 +623,8 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                     ("hide_system", jbool(settings.hide_system)),
                     ("theme", jstring(format!("{:?}", settings.theme))),
                     ("auto_update", jbool(settings.auto_update)),
+                    ("notifications", jbool(settings.notifications)),
+                    ("native_notifications", jbool(settings.native_notifications)),
                 ]));
             } else {
                 println!("launch_at_login = {}", settings.launch_at_login);
@@ -610,6 +636,8 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                 println!("hide_system = {}", settings.hide_system);
                 println!("theme = {:?}", settings.theme);
                 println!("auto_update = {}", settings.auto_update);
+                println!("notifications = {}", settings.notifications);
+                println!("native_notifications = {}", settings.native_notifications);
             }
             return Ok(());
         }
@@ -675,67 +703,46 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
             }
             Ok(())
         }
-        "alerts" => {
-            let path = io::config_dir(opts.config_dir.clone()).join("alerts.cfg");
-            let text = std::fs::read_to_string(path).unwrap_or_default();
-            let rules = alert::parse(&text)?;
-            if opts.command.get(1).is_some_and(|s| s == "check") {
-                let mut state = alert::AlertState::default();
-                let fired = alert::evaluate(&snap, &rules, &mut state);
-                if opts.json {
-                    print_json(&io::json::object(vec![(
-                        "fired",
-                        io::json::Value::Arr(
-                            fired
-                                .iter()
-                                .map(|item| {
-                                    io::json::object(vec![
-                                        ("name", jstring(crate::model::sanitize(&item.name, 128))),
-                                        (
-                                            "message",
-                                            jstring(crate::model::sanitize(&item.message, 512)),
-                                        ),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    )]));
-                } else if fired.is_empty() {
-                    println!("no alerts fired");
-                }
-                for item in &fired {
-                    if !opts.json {
-                        println!("{}", item.message);
-                    }
-                    // A scripted --json check must not pop up desktop notifications.
-                    if !opts.json {
-                        alert::notify(&item.message);
-                    }
-                }
-            } else if opts.json {
+        "alerts" if opts.command.get(1).is_some_and(|s| s == "check") => {
+            let rules = alert::load_in(opts.config_dir.clone()).map_err(CliError::from)?;
+            let mut state = alert::AlertState::default();
+            let fired = alert::evaluate(&snap, &rules, &mut state);
+            if opts.json {
                 print_json(&io::json::object(vec![(
-                    "rules",
+                    "fired",
                     io::json::Value::Arr(
-                        rules
+                        fired
                             .iter()
-                            .map(|rule| {
+                            .map(|item| {
                                 io::json::object(vec![
-                                    ("name", jstring(crate::model::sanitize(&rule.name, 128))),
-                                    ("subject", jstring(rule.subject.clone())),
-                                    ("op", jstring(rule.op.to_string())),
-                                    ("threshold", jnum(rule.threshold)),
-                                    ("sustain_secs", jnum(rule.sustain_secs as f64)),
+                                    ("name", jstring(crate::model::sanitize(&item.name, 128))),
+                                    ("subject", jstring(item.subject.clone())),
+                                    ("op", jstring(item.op.to_string())),
+                                    ("value", jnum(item.value)),
+                                    ("threshold", jnum(item.threshold)),
+                                    (
+                                        "pid",
+                                        match item.pid {
+                                            Some(pid) => jnum(pid as f64),
+                                            None => io::json::Value::Null,
+                                        },
+                                    ),
+                                    (
+                                        "message",
+                                        jstring(crate::model::sanitize(&item.message, 512)),
+                                    ),
                                 ])
                             })
                             .collect(),
                     ),
                 )]));
-            } else {
-                for rule in rules {
-                    println!(
-                        "{}: {} {} {} for {}s",
-                        rule.name, rule.subject, rule.op, rule.threshold, rule.sustain_secs
-                    );
+            } else if fired.is_empty() {
+                println!("no alerts fired");
+            }
+            for item in &fired {
+                if !opts.json {
+                    println!("{}", item.message);
+                    alert::notify(&item.message);
                 }
             }
             Ok(())
@@ -1348,6 +1355,121 @@ fn list_json(rows: &[&crate::model::ProcessRecord]) {
         );
     }
     println!("]}}");
+}
+
+fn alerts_path(opts: &Options) -> std::path::PathBuf {
+    io::config_dir(opts.config_dir.clone()).join("alerts.cfg")
+}
+
+fn alerts_command(opts: &Options) -> Result<(), CliError> {
+    let path = alerts_path(opts);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let rules = alert::parse(&text).map_err(CliError::usage)?;
+    match opts.command.get(1).map(String::as_str).unwrap_or("list") {
+        "list" => {
+            if opts.json {
+                print_json(&io::json::object(vec![(
+                    "rules",
+                    io::json::Value::Arr(
+                        rules
+                            .iter()
+                            .map(|rule| {
+                                io::json::object(vec![
+                                    ("name", jstring(rule.name.clone())),
+                                    ("subject", jstring(rule.subject.clone())),
+                                    ("op", jstring(rule.op.to_string())),
+                                    ("threshold", jnum(rule.threshold)),
+                                    ("sustain_secs", jnum(rule.sustain_secs as f64)),
+                                    ("cooldown_secs", jnum(rule.cooldown_secs as f64)),
+                                    ("rule", jstring(alert::format_rule(rule))),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]));
+            } else {
+                for rule in &rules {
+                    println!("{}", alert::format_rule(rule));
+                }
+            }
+            Ok(())
+        }
+        "add" => {
+            let line = opts
+                .command
+                .get(2)
+                .ok_or_else(|| CliError::usage("alerts add needs a rule line"))?;
+            let mut next = alert::parse(line).map_err(CliError::usage)?;
+            if next.len() != 1 {
+                return Err(CliError::usage("alerts add accepts exactly one rule"));
+            }
+            if rules.iter().any(|rule| rule.name == next[0].name) {
+                return Err(CliError::refused(format!(
+                    "rule '{}' already exists; use alerts remove first",
+                    next[0].name
+                )));
+            }
+            let mut text = text;
+            if !text.ends_with('\n') && !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line.trim());
+            text.push('\n');
+            std::fs::write(&path, text).map_err(|e| CliError::io(e.to_string()))?;
+            if opts.json {
+                print_json(&io::json::object(vec![
+                    ("ok", jbool(true)),
+                    ("added", jstring(next.remove(0).name)),
+                ]));
+            } else {
+                println!("added");
+            }
+            Ok(())
+        }
+        "remove" => {
+            let name = opts
+                .command
+                .get(2)
+                .ok_or_else(|| CliError::usage("alerts remove needs a rule name"))?;
+            let kept: Vec<_> = rules
+                .iter()
+                .filter(|rule| rule.name != *name)
+                .cloned()
+                .collect();
+            if kept.len() == rules.len() {
+                return Err(CliError::not_found(format!("no rule named '{name}'")));
+            }
+            alert::save_in(opts.config_dir.clone(), &kept).map_err(CliError::from)?;
+            if opts.json {
+                print_json(&io::json::object(vec![
+                    ("ok", jbool(true)),
+                    ("removed", jstring(name)),
+                ]));
+            } else {
+                println!("removed");
+            }
+            Ok(())
+        }
+        "explain" => {
+            let subject = opts
+                .command
+                .get(2)
+                .ok_or_else(|| CliError::usage("alerts explain needs a subject"))?;
+            let supported = alert::supported(subject);
+            if opts.json {
+                print_json(&io::json::object(vec![
+                    ("subject", jstring(subject)),
+                    ("supported", jbool(supported)),
+                ]));
+            } else if supported {
+                println!("{subject}: supported");
+            } else {
+                println!("{subject}: not sampled on this platform");
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!("unknown alerts command '{other}'"))),
+    }
 }
 
 fn info(opts: &Options, p: &crate::model::ProcessRecord) {

@@ -62,6 +62,28 @@ reports what the current source can see. All control actions support `--dry-run`
 values are `{"u":"Reason"}` in JSON. Process-supplied text is sanitized and length-bounded, and
 `--config-dir` makes scripts hermetic. Full details: [docs/FORMAT.md](docs/FORMAT.md).
 
+### Threshold alerts and the tray
+
+Right-click a process and choose **Alert on this process...** to pin a rule to that PID and
+start time. Rules live in `alerts.cfg`:
+
+```text
+hot: cpu.total > 90 for 30s every 5m
+low: mem.available < 1g
+chrome: proc:chrome.exe mem > 4g for 60s
+io: pid:1234@1765123200000 disk.read > 10m
+```
+
+`for` is how long the condition must hold, `every` is the cooldown. Over (`>`) and under (`<`)
+both work; unsupported subjects are rejected at load time. `manager alerts explain <subject>`
+tells an agent what can be sampled, and `manager --source=fake:alert alerts check --json`
+fires a deterministic rule for tests. Alerts appear as short-lived cards in the lower-right
+of the window; clicking a card selects the process. Native toasts are opt-in with
+`manager settings native_notifications=true`; in-app cards can be turned off with
+`notifications=false`. Windows has a tray icon with Open / Pause updates / Quit and supports
+`start_minimized = true` to launch hidden into the tray; macOS and Linux do not have a tray
+backend yet and say so rather than pretending.
+
 Note: one-shot commands sample twice ~300 ms apart so CPU percentages have a real delta.
 
 ![manager window](screenshots/manager-window.png)

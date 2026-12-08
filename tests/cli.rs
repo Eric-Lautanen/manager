@@ -276,6 +276,73 @@ fn settings_honour_config_dir_and_audit_records_use_ids() {
 }
 
 #[test]
+fn alert_rules_can_be_managed_by_an_agent() {
+    let sandbox = Sandbox::new("alerts");
+    let config = sandbox.arg();
+    let add = invoke(&[
+        &config,
+        "alerts",
+        "add",
+        "hot: cpu.total > 90 for 1s every 5s",
+        "--json",
+    ]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let list = invoke(&[&config, "alerts", "list", "--json"]);
+    let value =
+        manager::io::json::parse(&String::from_utf8_lossy(&list.stdout)).expect("alert list JSON");
+    let rules = value.get("rules").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].get("name").and_then(|v| v.as_str()), Some("hot"));
+    assert_eq!(
+        rules[0].get("cooldown_secs").and_then(|v| v.as_f64()),
+        Some(5.0)
+    );
+
+    let explain = invoke(&[&config, "alerts", "explain", "proc:browser gpu", "--json"]);
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&explain.stdout)).unwrap();
+    assert_eq!(
+        value.get("supported").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    let removed = invoke(&[&config, "alerts", "remove", "hot", "--json"]);
+    assert!(removed.status.success());
+    assert!(fs::read_to_string(sandbox.dir.join("alerts.cfg"))
+        .unwrap()
+        .lines()
+        .all(|line| !line.starts_with("hot:")));
+}
+
+#[test]
+fn fake_alert_scenario_fires_a_structured_check() {
+    let sandbox = Sandbox::new("fire");
+    let config = sandbox.arg();
+    let add = invoke(&[
+        &config,
+        "alerts",
+        "add",
+        "mem: proc:browser mem > 1g",
+        "--json",
+    ]);
+    assert!(add.status.success());
+    let out = invoke(&["--source=fake:alert", &config, "alerts", "check", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let fired = value.get("fired").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].get("pid").and_then(|v| v.as_f64()), Some(100.0));
+    assert_eq!(fired[0].get("op").and_then(|v| v.as_str()), Some(">"));
+}
+
+#[test]
 fn json_parser_rejects_excessive_nesting() {
     let nested = format!("{}[{}]", "[".repeat(65), "]".repeat(65));
     assert!(manager::io::json::parse(&nested).is_err());

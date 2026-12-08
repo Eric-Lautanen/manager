@@ -77,6 +77,15 @@ pub enum CursorShape {
 ///
 /// `test` is in every gate so the tests that drive platform-shaped input keep
 /// running on every host, not just the one that can produce it.
+/// Commands from the system tray icon. Only Windows has a tray backend today;
+/// the variant is test-visible everywhere so app behaviour stays verifiable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    Open,
+    Pause,
+    Quit,
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Resized {
@@ -171,5 +180,8 @@ pub enum Event {
     /// change, including the ones the OS makes on its own (a drag of the title
     /// bar, a maximize by the WM).
     WindowGeometry(WindowGeometry),
+    /// A tray icon was clicked or one of its menu items was chosen.
+    #[cfg(any(target_os = "windows", test))]
+    TrayAction(TrayAction),
     CloseRequested,
 }

@@ -24,7 +24,7 @@ use crate::{
     error::{Error, Result},
     gfx::canvas::Canvas,
     ui::{
-        event::{CursorShape, Event, Key, Modifiers, MouseButton, WindowGeometry},
+        event::{CursorShape, Event, Key, Modifiers, MouseButton, TrayAction, WindowGeometry},
         titlebar::TitleHit,
     },
 };
@@ -364,6 +364,41 @@ mod ffi {
     }
     /// `WM_APP` — the base for application-private messages.
     pub const WM_APP: u32 = 0x8000;
+    /// Tray callback: `lParam` carries the mouse message (`WM_LBUTTONUP`, ...).
+    pub const WM_APP_TRAY: u32 = WM_APP + 2;
+    pub const WM_COMMAND: u32 = 0x0111;
+    pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    /// `NOTIFYICONDATAW` flags used by our icon.
+    pub const NIF_MESSAGE: u32 = 0x0001;
+    pub const NIF_ICON: u32 = 0x0002;
+    pub const NIF_TIP: u32 = 0x0004;
+    pub const NIM_ADD: u32 = 0;
+    pub const NIM_DELETE: u32 = 2;
+    pub const MF_STRING: u32 = 0x0000;
+    pub const TPM_LEFTALIGN: u32 = 0x0000;
+    pub const TPM_BOTTOMALIGN: u32 = 0x0020;
+
+    /// Full `NOTIFYICONDATAW` (version 3 layout). `cbSize` must be the whole
+    /// struct or Shell32 may reject the call on newer Windows.
+    #[repr(C)]
+    pub struct NotifyIconDataW {
+        pub cb_size: u32,
+        pub hwnd: Hwnd,
+        pub u_id: u32,
+        pub u_flags: u32,
+        pub u_callback_message: u32,
+        pub h_icon: Handle,
+        pub sz_tip: [u16; 128],
+        pub dw_state: u32,
+        pub dw_state_mask: u32,
+        pub sz_info: [u16; 256],
+        /// `uTimeout`/`uVersion` union; we use `uVersion`.
+        pub u_version: u32,
+        pub sz_info_title: [u16; 64],
+        pub dw_info_flags: u32,
+        pub guid_item: [u8; 16],
+        pub h_balloon_icon: Handle,
+    }
     /// `PM_NOREMOVE` for `PeekMessageW`: look, do not take.
     pub const PM_NOREMOVE: u32 = 0x0000;
     /// Ask the window proc to start (wParam 1) or stop (0) the animation
@@ -407,6 +442,7 @@ mod ffi {
     pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
     pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
     pub const CW_USEDEFAULT: i32 = i32::MIN; // 0x80000000
+    pub const SW_HIDE: i32 = 0;
     pub const SW_SHOW: i32 = 5;
     pub const SW_MINIMIZE: i32 = 6;
     pub const SW_MAXIMIZE: i32 = 3;
@@ -663,6 +699,21 @@ mod ffi {
         pub fn get_system_metrics(index: i32) -> i32;
         #[link_name = "GetCursorPos"]
         pub fn get_cursor_pos(pt: *mut Point) -> i32;
+        #[link_name = "CreatePopupMenu"]
+        pub fn create_popup_menu() -> Handle;
+        #[link_name = "AppendMenuW"]
+        pub fn append_menu_w(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
+        #[link_name = "TrackPopupMenuEx"]
+        pub fn track_popup_menu_ex(
+            menu: Handle,
+            flags: u32,
+            x: i32,
+            y: i32,
+            hwnd: Hwnd,
+            params: *const c_void,
+        ) -> i32;
+        #[link_name = "DestroyMenu"]
+        pub fn destroy_menu(menu: Handle) -> i32;
         #[link_name = "SetTimer"]
         pub fn set_timer(hwnd: Hwnd, id: usize, ms: u32, proc: *const c_void) -> usize;
         #[link_name = "SystemParametersInfoW"]
@@ -762,6 +813,8 @@ mod ffi {
             show: i32,
         ) -> Hinstance;
         /// The small (usually 16x16) icon of an executable, no COM needed.
+        #[link_name = "Shell_NotifyIconW"]
+        pub fn shell_notify_icon_w(message: u32, data: *mut NotifyIconDataW) -> i32;
         #[link_name = "ExtractIconExW"]
         pub fn extract_icon_ex_w(
             file: *const u16,
@@ -1095,6 +1148,70 @@ fn touch_action(flags: u32) -> TouchAction {
     }
 }
 
+// ---------------------------------------------------------------- tray
+
+const TRAY_OPEN: usize = 1;
+const TRAY_PAUSE: usize = 2;
+const TRAY_QUIT: usize = 3;
+
+/// Add the tray icon. A failure is non-fatal: the window itself still works and
+/// the CLI keeps reporting the truth about what the OS accepted.
+unsafe fn tray_add(hwnd: Hwnd, icon: Handle) -> Option<Handle> {
+    let mut data: ffi::NotifyIconDataW = mem::zeroed();
+    data.cb_size = mem::size_of::<ffi::NotifyIconDataW>() as u32;
+    data.hwnd = hwnd;
+    data.u_id = 1;
+    data.u_flags = ffi::NIF_MESSAGE | ffi::NIF_ICON | ffi::NIF_TIP;
+    data.u_callback_message = ffi::WM_APP_TRAY;
+    data.h_icon = icon;
+    let tip = wide("manager");
+    for (slot, unit) in data.sz_tip.iter_mut().zip(tip.iter().take(127)) {
+        *slot = *unit;
+    }
+    if ffi::shell_notify_icon_w(ffi::NIM_ADD, &mut data) == 0 {
+        return None;
+    }
+    Some(icon)
+}
+
+unsafe fn tray_delete(hwnd: Hwnd) {
+    let mut data: ffi::NotifyIconDataW = mem::zeroed();
+    data.cb_size = mem::size_of::<ffi::NotifyIconDataW>() as u32;
+    data.hwnd = hwnd;
+    data.u_id = 1;
+    ffi::shell_notify_icon_w(ffi::NIM_DELETE, &mut data);
+}
+
+unsafe fn tray_menu(st: &mut State, hwnd: Hwnd) {
+    let menu = ffi::create_popup_menu();
+    if menu.is_null() {
+        return;
+    }
+    let open = wide("Open manager");
+    let pause = wide(if st.handler.is_paused() {
+        "Resume updates"
+    } else {
+        "Pause updates"
+    });
+    let quit = wide("Quit");
+    ffi::append_menu_w(menu, ffi::MF_STRING, TRAY_OPEN, open.as_ptr());
+    ffi::append_menu_w(menu, ffi::MF_STRING, TRAY_PAUSE, pause.as_ptr());
+    ffi::append_menu_w(menu, ffi::MF_STRING, TRAY_QUIT, quit.as_ptr());
+    let mut point = mem::zeroed();
+    if ffi::get_cursor_pos(&mut point) != 0 {
+        ffi::set_foreground_window(hwnd);
+        ffi::track_popup_menu_ex(
+            menu,
+            ffi::TPM_LEFTALIGN | ffi::TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            hwnd,
+            null(),
+        );
+    }
+    ffi::destroy_menu(menu);
+}
+
 // ---------------------------------------------------------------- state & host
 
 struct State {
@@ -1127,6 +1244,8 @@ struct State {
     mouse_tracking: bool,
     /// OS dark preference as last seen; WM_SETTINGCHANGE compares against it.
     handler_dark: bool,
+    /// The tray icon, owned by the shell while the window is alive.
+    tray: Option<Handle>,
 }
 
 impl State {
@@ -1317,8 +1436,16 @@ impl Host for WinHost {
         }
     }
     fn minimize(&mut self) {
-        // SAFETY: hand-bound OS call copied from editor commit ea6672b78ebdf168c55c42338df7cebbd4a6a6ae; its FFI is audited in docs/EDITOR_FINDINGS.md.
-        unsafe { show_window(self.hwnd, SW_MINIMIZE) };
+        // A tray-started window is already hidden. ShowWindow(SW_MINIMIZE) on a
+        // hidden window can make it visible-and-iconic, which would undo
+        // start_minimized on the first heartbeat.
+        unsafe {
+            if is_window_visible(self.hwnd) == 0 {
+                return;
+            }
+            // SAFETY: hand-bound OS call copied from editor commit ea6672b78ebdf168c55c42338df7cebbd4a6a6ae; its FFI is audited in docs/EDITOR_FINDINGS.md.
+            show_window(self.hwnd, SW_MINIMIZE);
+        }
     }
     fn open_url(&mut self, url: &str) {
         // ShellExecute with the "open" verb launches the default browser.
@@ -2576,7 +2703,40 @@ unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) 
             dispatch(st, hwnd, Event::CloseRequested);
             1
         }
+        WM_APP_TRAY => {
+            // Tray notifications arrive as an app message; lParam is the
+            // original mouse message (button up / double click).
+            match lp as u32 {
+                ffi::WM_LBUTTONUP | ffi::WM_LBUTTONDBLCLK => {
+                    show_window(hwnd, SW_RESTORE);
+                    ffi::set_foreground_window(hwnd);
+                    dispatch(st, hwnd, Event::TrayAction(TrayAction::Open));
+                }
+                ffi::WM_RBUTTONUP => tray_menu(st, hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND => match wp & 0xffff {
+            TRAY_OPEN => {
+                show_window(hwnd, SW_RESTORE);
+                ffi::set_foreground_window(hwnd);
+                dispatch(st, hwnd, Event::TrayAction(TrayAction::Open));
+                0
+            }
+            TRAY_PAUSE => {
+                dispatch(st, hwnd, Event::TrayAction(TrayAction::Pause));
+                0
+            }
+            TRAY_QUIT => {
+                dispatch(st, hwnd, Event::TrayAction(TrayAction::Quit));
+                0
+            }
+            _ => def_window_proc_w(hwnd, msg, wp, lp),
+        },
         WM_DESTROY => {
+            let _ = st.tray.take();
+            tray_delete(hwnd);
             post_quit_message(0);
             0
         }
@@ -2754,6 +2914,7 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
         // screen (CW_USEDEFAULT parks a WS_POPUP window in the top-left
         // corner). Read before the handler moves into `State`.
         let asked = handler.initial_window();
+        let start_hidden = handler.start_hidden();
         let maximized = asked.is_some_and(|g| g.maximized);
         let (win_w, win_h) = (super::DEFAULT_SIZE.0 as i32, super::DEFAULT_SIZE.1 as i32);
         let (sx, sy) = (
@@ -2789,6 +2950,7 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
             last_mouse: (0.0, 0.0),
             mouse_tracking: false,
             handler_dark: system_prefers_dark(),
+            tray: None,
         }));
 
         let hwnd = create_window_ex_w(
@@ -2851,12 +3013,17 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
             send_message_w(hwnd, WM_SETICON, ICON_SMALL, icon as isize);
             send_message_w(hwnd, WM_SETICON, ICON_BIG, icon as isize);
         }
+        (*state).tray = tray_add(hwnd, icon);
         // A session that ended maximized opens maximized — at the normal rect,
         // so un-maximizing lands where the user left it (and the rect the app
         // keeps for the next restore is never the work area). The maximized
         // resize fires its own WM_SIZE on show; the pre-painted frame holds
         // until the resized one lands.
-        show_window(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+        if start_hidden {
+            show_window(hwnd, SW_HIDE);
+        } else {
+            show_window(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+        }
         // …but that first call is *ignored* when the process was started with
         // `STARTF_USESHOWWINDOW` set: Windows uses the `STARTUPINFO`'s
         // `wShowWindow` for it, not our argument. An installer, a restart
@@ -2868,16 +3035,20 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
         // `ShowWindow` honours its argument, so recovering is just doing it
         // again now that the flag's one free shot is spent. Hidden and
         // minimized are both wrong here and are both undone.
-        if is_iconic(hwnd) != 0 {
-            show_window(hwnd, SW_RESTORE);
-        }
-        if is_iconic(hwnd) != 0 || is_window_visible(hwnd) == 0 {
-            show_window(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+        if !start_hidden {
+            if is_iconic(hwnd) != 0 {
+                show_window(hwnd, SW_RESTORE);
+            }
+            if is_iconic(hwnd) != 0 || is_window_visible(hwnd) == 0 {
+                show_window(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+            }
         }
         // Published before the first frame: an update prompt that is waiting for
         // the window to own itself to can proceed the moment it is up.
         MAIN_HWND.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
-        come_to_the_front(hwnd);
+        if !start_hidden {
+            come_to_the_front(hwnd);
+        }
 
         let mut msg: Msg = mem::zeroed();
         loop {
@@ -2905,6 +3076,9 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
         }
         if let Some(t) = (*state).frame_timer.take() {
             close_handle(t);
+        }
+        if (*state).tray.take().is_some() {
+            tray_delete(hwnd);
         }
         drop(Box::from_raw(state));
         Ok(())
@@ -3079,6 +3253,7 @@ mod tests {
             last_mouse: (0.0, 0.0),
             mouse_tracking: false,
             handler_dark: false,
+            tray: None,
         };
         (st, rec)
     }

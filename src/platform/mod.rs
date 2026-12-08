@@ -255,6 +255,19 @@ pub trait Handler {
         None
     }
 
+    /// Create the window hidden because a tray icon will own visibility. Only
+    /// the Windows backend honours this today; other backends return `false`
+    /// and the app still minimises on its first tick.
+    fn start_hidden(&self) -> bool {
+        false
+    }
+
+    /// Reflect pause state in the tray menu label. Default false for backends
+    /// that do not expose a tray.
+    fn is_paused(&self) -> bool {
+        false
+    }
+
     /// Resize strip (physical px) the platform may claim at client point
     /// `(x, y)`, given its own band `band`. Backends call this from their edge
     /// hit test so app-drawn things that live flush against a border —

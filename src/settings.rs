@@ -40,6 +40,11 @@ pub struct Settings {
     /// Whether the app may check for updates. The updater itself is deferred; the preference
     /// is stored now so it is ready when that lands.
     pub auto_update: bool,
+    /// Show threshold alerts as short-lived cards in the lower-right of the window.
+    pub notifications: bool,
+    /// Also ask the OS for a native toast. Unpackaged-toast delivery is unverified on macOS
+    /// and Linux, so this is opt-in rather than the default.
+    pub native_notifications: bool,
     pub theme: ThemeChoice,
     unknown: BTreeMap<String, String>,
 }
@@ -57,6 +62,8 @@ impl Default for Settings {
             hide_system: false,
             theme: ThemeChoice::Auto,
             auto_update: true,
+            notifications: true,
+            native_notifications: false,
             unknown: BTreeMap::new(),
         }
     }
@@ -119,6 +126,12 @@ impl Settings {
                     s.auto_update =
                         !matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "off")
                 }
+                "notifications" => {
+                    s.notifications = value.eq_ignore_ascii_case("true") || value == "1"
+                }
+                "native_notifications" => {
+                    s.native_notifications = value.eq_ignore_ascii_case("true") || value == "1"
+                }
                 "theme" => {
                     s.theme = match value.to_ascii_lowercase().as_str() {
                         "light" => ThemeChoice::Light,
@@ -144,7 +157,7 @@ impl Settings {
         let dir = config.parent().unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(dir)?;
         let mut text = format!(
-            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\ntheme = {}\nauto_update = {}\n",
+            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\ntheme = {}\nauto_update = {}\nnotifications = {}\nnative_notifications = {}\n",
             self.launch_at_login,
             self.start_minimized,
             self.refresh_ms,
@@ -165,6 +178,8 @@ impl Settings {
                 ThemeChoice::Dark => "dark",
             },
             self.auto_update,
+            self.notifications,
+            self.native_notifications,
         );
         for (key, value) in &self.unknown {
             text.push_str(&format!("{key} = {value}\n"));
@@ -215,7 +230,11 @@ impl Settings {
                     _ => return Err("theme must be auto, light, medium or dark".into()),
                 };
             }
-            "auto_update" | "only_my_processes" | "hide_system" => {
+            "auto_update"
+            | "only_my_processes"
+            | "hide_system"
+            | "notifications"
+            | "native_notifications" => {
                 let on = match value {
                     "true" | "1" | "on" => true,
                     "false" | "0" | "off" => false,
@@ -224,6 +243,8 @@ impl Settings {
                 match key {
                     "only_my_processes" => self.only_my_processes = on,
                     "hide_system" => self.hide_system = on,
+                    "notifications" => self.notifications = on,
+                    "native_notifications" => self.native_notifications = on,
                     _ => self.auto_update = on,
                 }
             }

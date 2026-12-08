@@ -9,7 +9,15 @@ use crate::model::{
 use crate::sys::{Source, SourceError};
 use std::collections::BTreeSet;
 
-pub const SCENARIOS: [&str; 6] = ["steady", "churn", "unavailable", "pid-reuse", "hung", "big"];
+pub const SCENARIOS: [&str; 7] = [
+    "steady",
+    "churn",
+    "unavailable",
+    "pid-reuse",
+    "hung",
+    "big",
+    "alert",
+];
 
 pub struct FakeSource {
     scenario: String,
@@ -137,6 +145,13 @@ impl Source for FakeSource {
         processes[2].app_family = Some("browser".into());
         processes[3].parent_pid = Some(1);
 
+        if self.scenario == "alert" {
+            // Deterministic numbers for threshold-rule tests and demos: supply
+            // every metric an agent is likely to set a rule on.
+            snap.system.mem_available = Metric::Value(512 * 1024 * 1024);
+            processes[1].mem = Metric::Value(6 * 1024 * 1024 * 1024);
+            processes[1].disk_read_bps = Metric::Value(20.0 * 1024.0 * 1024.0);
+        }
         if self.scenario == "hung" {
             processes[3].state = ProcessState::NotResponding;
             processes[3].cmdline = Metric::Unavailable(Unavailable::AccessDenied);

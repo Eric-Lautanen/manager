@@ -514,6 +514,46 @@ This mattered because agents are a first-class consumer (AGENTS.md §1).
 that is what a snapshot consumer expects; `export csv|md|tree` apply the filters. This is
 documented rather than silently changing the JSON shape.
 
+## 2026-12-09 — tray and threshold notifications
+
+The roadmap puts the tray widget in "future ideas" (§8 item 5) and alerts in v1 (§6). The user
+asked to start both now, so the tray is being built earlier than the roadmap sequence; this is
+a deliberate deviation, not a guessed phase. Windows first; macOS menu-bar and Linux X11 tray
+icons remain unimplemented and are documented as such.
+
+**Alert grammar decisions**
+- `name: subject > value [for 30s] [every 2m]`. `for` is sustain, `every` is cooldown
+  (default 60 s). Durations accept `s`, `m`, `h`; sizes accept `k`, `m`, `g`.
+- A process rule targets `pid:N@start` (preferred — survives PID reuse), `pid:N` (any start)
+  or `proc:name` (exact, extension-insensitive, then lowest-PID substring). State is keyed by
+  rule name + subject so two rules with the same name do not collide.
+- Subjects that the samplers cannot produce today (`gpu`, `net.rx`/`net.tx` per process,
+  `mem.virtual` system, etc.) are **rejected at parse time** with a line-numbered error. A
+  rule that can never fire is worse than no rule; `manager alerts explain <subject>` lets an
+  agent test support before writing one.
+- `Fired` carries the observed value, operator, threshold, PID and start. The CLI JSON check
+  exposes all of them; the in-app card is clickable and selects by PID + start.
+
+**Delivery decisions**
+- In-app lower-right cards are the default (`notifications = true`, ~7 s, max 4, click to
+  dismiss/select). Native toasts are opt-in (`native_notifications = false`) because
+  unpackaged toast delivery is platform-dependent and the macOS/Linux shims cannot report
+  actual delivery (`notify-send` spawn success is not a delivered notification).
+- Windows toast: a constant PowerShell script reads the message from stdin; the toast text is
+  inserted as an XML **text node**, never spliced into a script string. Verified on this
+  machine with `manager notify "..."`. Clickable toast actions ("end this process") still
+  need a native API and are deferred — the click path is in-app for now.
+- Native notification calls spawn a thread so a PowerShell process never blocks paint.
+
+**Tray decisions**
+- `Handler::start_hidden()` lets the backend create the window hidden; Windows dispatches
+  `Event::TrayAction` for left-click, double-click and menu commands. `WinHost::minimize`
+  no-ops on a hidden window — otherwise the first heartbeat's `start_minimized` minimise made
+  it visible again.
+- Verified live on Windows: hidden start (no visible window), tray left-click restores the
+  window, tray Quit exits the process. Tray icon appearance in the notification area and
+  macOS/Linux behaviour remain unverified.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

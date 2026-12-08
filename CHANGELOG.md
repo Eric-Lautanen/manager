@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — tray and threshold notifications
+
+- Windows system tray icon with Open / Pause updates / Quit menu, left-click to reveal the
+  window, and true hidden start when `start_minimized = true`. macOS and Linux keep the old
+  behaviour and report the missing tray honestly.
+- Threshold rules now support per-process targets (`pid:N@start`, `pid:N`, `proc:name`) and
+  metrics (`cpu`, `mem`, `mem.virtual`, `cpu.time`, `disk.read`, `disk.write`, `threads`,
+  `handles`, `age`), over/under operators, `for <duration>` sustain and `every <duration>`
+  cooldown. Rules that reference unsampled data (per-process network/GPU) are rejected at
+  load time with a clear error instead of silently never firing.
+- Right-click a process → "Alert on this process..." opens a rule editor pre-filled with the
+  process's PID + start time. In-app alert cards stack in the lower-right, can be clicked to
+  select the offending process, and expire on heartbeats. Settings expose in-app alerts and
+  opt-in native toasts; the Windows PowerShell toast script now passes text on stdin and
+  builds its XML node safely (verified locally).
+- Added `fake:alert` for deterministic threshold demos, `manager alerts add|remove|explain`,
+  `manager notify <message>`, JSON rule/check payloads with observed values and PID/start,
+  and `settings notifications/native_notifications` keys.
+- Fixed alert evaluation running on every 40 ms heartbeat instead of only on adopted samples,
+  and the status banner never requesting a redraw when it cleared.
+
 ## Unreleased — agent-facing CLI contract
 
 - Global options (`--json`, `--csv`, `--source`, `--config-dir`, `--top`, `--sort`, `--filter`,

@@ -216,6 +216,16 @@ struct PendingKill {
     force: bool,
 }
 
+/// A short-lived alert card in the lower-right of the window. `ticks` counts
+/// heartbeats so it survives a paused sampler and needs no wall-clock calls.
+#[derive(Clone, Debug)]
+struct AlertToast {
+    message: String,
+    ticks: u32,
+    pid: Option<u32>,
+    start: Option<i64>,
+}
+
 const MENU_ITEM_H: f32 = 28.0;
 const FOOTER_LABELS: [&str; 4] = ["Help", "About", "Theme", "Settings"];
 
@@ -258,13 +268,14 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 3] = [
         ],
     ),
 ];
-const MENU_ITEMS: [&str; 6] = [
+const MENU_ITEMS: [&str; 7] = [
     "End task",
     "Force kill",
     "Suspend / resume",
     "Lower / restore priority",
     "Why is this running?",
     "Copy PID",
+    "Alert on this process...",
 ];
 
 struct MenuState {
@@ -278,6 +289,7 @@ enum Overlay {
     Menu,
     Settings,
     Goto,
+    AlertRule,
     Palette,
     About,
     Confirm,
@@ -473,7 +485,11 @@ pub struct App {
     glossary: Vec<(String, String, String, String)>,
     alert_rules: Vec<crate::alert::Rule>,
     alert_state: crate::alert::AlertState,
-    alerts_fired: Vec<String>,
+    alerts_fired: Vec<crate::alert::Fired>,
+    toasts: Vec<AlertToast>,
+    /// Text of the per-process alert rule being edited, plus an inline error.
+    alert_edit: Option<String>,
+    alert_edit_error: Option<String>,
     session: Session,
     start_minimized: bool,
     minimized_once: bool,
@@ -606,6 +622,9 @@ impl App {
             alert_rules,
             alert_state: crate::alert::AlertState::default(),
             alerts_fired: Vec::new(),
+            toasts: Vec::new(),
+            alert_edit: None,
+            alert_edit_error: None,
             session,
             start_minimized: settings.start_minimized,
             minimized_once: false,
@@ -928,6 +947,24 @@ impl App {
         }
     }
 
+    fn scroll_to_selection(&mut self) {
+        self.sync_scroll_metrics();
+        let rows = self.rows();
+        let index = self
+            .selection
+            .and_then(|id| rows.iter().position(|r| r.process.id == id));
+        drop(rows);
+        let Some(index) = index else { return };
+        let row_h = ROW_H * self.scale;
+        let row_y = index as f32 * row_h;
+        let bottom = self.scroll.offset + self.scroll.viewport_height;
+        if row_y < self.scroll.offset {
+            self.scroll.scroll_by(row_y - self.scroll.offset);
+        } else if row_y + row_h > bottom {
+            self.scroll.scroll_by(row_y + row_h - bottom);
+        }
+    }
+
     fn selected(&self) -> Option<&ProcessRecord> {
         self.selection.and_then(|id| self.snapshot.find(&id))
     }
@@ -1063,12 +1100,38 @@ impl App {
             self.update_smoothing();
             self.update_leader();
         }
-        if !self.alert_rules.is_empty() {
-            let fired =
+        if adopted && !self.alert_rules.is_empty() {
+            self.alerts_fired =
                 crate::alert::evaluate(&self.snapshot, &self.alert_rules, &mut self.alert_state);
-            self.alerts_fired = fired.into_iter().map(|f| f.message).collect();
-            changed |= !self.alerts_fired.is_empty();
+            if !self.alerts_fired.is_empty() {
+                changed = true;
+                for item in &self.alerts_fired {
+                    if self.settings.notifications {
+                        self.toasts.push(AlertToast {
+                            message: crate::model::sanitize(&item.message, 180),
+                            ticks: 180,
+                            pid: item.pid,
+                            start: item.start,
+                        });
+                        if self.toasts.len() > 4 {
+                            self.toasts.remove(0);
+                        }
+                    }
+                    if self.settings.native_notifications {
+                        // Shelling out to a toast helper can block; keep it off the paint thread.
+                        let message = item.message.clone();
+                        std::thread::spawn(move || crate::alert::notify(&message));
+                    }
+                }
+            }
         }
+        // Age toasts on heartbeats, not on sampler ticks, so they disappear while paused too.
+        let before = self.toasts.len();
+        for toast in &mut self.toasts {
+            toast.ticks = toast.ticks.saturating_sub(1);
+        }
+        self.toasts.retain(|toast| toast.ticks > 0);
+        changed |= self.toasts.len() != before;
         if self.theme_auto
             && self
                 .snapshot
@@ -1239,6 +1302,67 @@ impl App {
         ))
     }
 
+    fn toast_rects(&self) -> Vec<Rect> {
+        let s = self.scale;
+        let w = 360.0 * s;
+        let h = 46.0 * s;
+        let x = self.width - w - 14.0 * s;
+        let base = self.height - FOOTER_H * s - h;
+        (0..self.toasts.len())
+            .map(|i| Rect::new(x, base - i as f32 * (h + 8.0 * s), w, h))
+            .collect()
+    }
+
+    fn alert_edit_rect(&self) -> Rect {
+        let s = self.scale;
+        let w = (520.0 * s).min(self.width - 24.0 * s).max(260.0 * s);
+        let h = 164.0 * s;
+        Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
+    }
+
+    fn alert_edit_buttons(&self) -> Vec<(Rect, usize)> {
+        let Some((r, Overlay::AlertRule)) = self.overlay_rect() else {
+            return Vec::new();
+        };
+        let s = self.scale;
+        let w = 96.0 * s;
+        let h = 28.0 * s;
+        let y = r.bottom() - h - 12.0 * s;
+        vec![
+            (Rect::new(r.x + 16.0 * s, y, w, h), 0),
+            (Rect::new(r.x + 16.0 * s + w + 8.0 * s, y, w, h), 1),
+        ]
+    }
+
+    fn apply_alert_edit(&mut self) {
+        let text = self.alert_edit.take().unwrap_or_default();
+        let parsed = match crate::alert::parse(&text) {
+            Ok(rules) if rules.len() == 1 => rules,
+            Ok(_) => {
+                self.alert_edit = Some(text);
+                self.alert_edit_error = Some("enter exactly one rule".to_owned());
+                return;
+            }
+            Err(error) => {
+                self.alert_edit = Some(text);
+                self.alert_edit_error = Some(error);
+                return;
+            }
+        };
+        let mut rules = crate::alert::load_in(None).unwrap_or_default();
+        rules.retain(|rule| rule.name != parsed[0].name);
+        rules.push(parsed[0].clone());
+        if let Err(error) = crate::alert::save_in(None, &rules) {
+            self.alert_edit = Some(text);
+            self.alert_edit_error = Some(error);
+            return;
+        }
+        self.alert_rules = rules;
+        self.alert_state = crate::alert::AlertState::default();
+        self.alert_edit_error = None;
+        self.set_notice(&format!("alert '{}' saved", parsed[0].name));
+    }
+
     fn goto_rect(&self) -> Rect {
         let s = self.scale;
         let w = 360.0 * s;
@@ -1303,6 +1427,18 @@ impl App {
                     host.clipboard_set(&p.id.pid.to_string());
                 }
             }
+            6 => {
+                let p = self.snapshot.find(&menu.id);
+                let rule = match p {
+                    Some(p) => format!(
+                        "proc-alert: pid:{}@{} cpu > 80 for 10s",
+                        p.id.pid, p.id.start
+                    ),
+                    None => "proc-alert: proc:name cpu > 80 for 10s".to_owned(),
+                };
+                self.alert_edit = Some(rule);
+                self.alert_edit_error = None;
+            }
             _ => {}
         }
     }
@@ -1352,6 +1488,20 @@ impl App {
                         self.run_menu_action(index, host);
                     }
                 }
+                _ => {}
+            }
+            return;
+        }
+        if self.alert_edit.is_some() {
+            match key {
+                Key::Escape => self.close_overlay(),
+                Key::Backspace => {
+                    if let Some(text) = self.alert_edit.as_mut() {
+                        text.pop();
+                    }
+                    self.alert_edit_error = None;
+                }
+                Key::Enter => self.apply_alert_edit(),
                 _ => {}
             }
             return;
@@ -1572,6 +1722,8 @@ impl App {
             "Lazy sort",
             "Only my processes",
             "Hide system",
+            "In-app alerts",
+            "Native toasts (opt-in)",
         ]
         .iter()
         .map(|label| (*label).to_owned())
@@ -1587,10 +1739,10 @@ impl App {
         let section_h = 20.0 * s;
         let header = panel::HEADER_H * s;
         let pad = 8.0 * s;
-        let h = header + pad + 3.0 * section_h + 7.0 * row_h + pad;
+        let h = header + pad + 4.0 * section_h + 9.0 * row_h + pad;
         let x = self.width - w - 12.0 * s;
         let y = (self.height - FOOTER_H * s - h - 8.0 * s).max(TITLE_H * s + 4.0 * s);
-        let mut rects = Vec::with_capacity(7);
+        let mut rects = Vec::with_capacity(9);
         let mut cy = y + header + pad + section_h;
         rects.push((Rect::new(x, cy, w, row_h), 0));
         cy += row_h + section_h;
@@ -1600,6 +1752,11 @@ impl App {
         }
         cy += section_h;
         for i in 4..=6 {
+            rects.push((Rect::new(x, cy, w, row_h), i));
+            cy += row_h;
+        }
+        cy += section_h;
+        for i in 7..=8 {
             rects.push((Rect::new(x, cy, w, row_h), i));
             cy += row_h;
         }
@@ -1629,6 +1786,8 @@ impl App {
             }
             5 => self.only_my_processes = !self.only_my_processes,
             6 => self.hide_system = !self.hide_system,
+            7 => self.settings.notifications = !self.settings.notifications,
+            8 => self.settings.native_notifications = !self.settings.native_notifications,
             _ => {}
         }
         self.persist_settings();
@@ -2056,6 +2215,8 @@ impl App {
             Some(Overlay::Settings)
         } else if self.goto.is_some() {
             Some(Overlay::Goto)
+        } else if self.alert_edit.is_some() {
+            Some(Overlay::AlertRule)
         } else if self.palette_open {
             Some(Overlay::Palette)
         } else if self.show_about {
@@ -2081,6 +2242,7 @@ impl App {
             Overlay::Menu => self.menu_panel_rect()?,
             Overlay::Settings => self.settings_panel_rect(),
             Overlay::Goto => self.goto_rect(),
+            Overlay::AlertRule => self.alert_edit_rect(),
             Overlay::Palette => self.palette_rect(),
             Overlay::About => self.about_rect(),
             Overlay::Confirm => self.confirm_rect(),
@@ -2225,6 +2387,10 @@ impl App {
             }
             Some(Overlay::Settings) => self.show_settings = false,
             Some(Overlay::Goto) => self.goto = None,
+            Some(Overlay::AlertRule) => {
+                self.alert_edit = None;
+                self.alert_edit_error = None;
+            }
             Some(Overlay::Palette) => self.palette_open = false,
             Some(Overlay::About) => self.show_about = false,
             Some(Overlay::Confirm) => self.pending = None,
@@ -2345,8 +2511,8 @@ impl App {
             sort_name,
             self.snapshot.own_tick_us,
         );
-        if let Some(message) = self.alerts_fired.first() {
-            let text = format!("! {}", truncate(message, 90));
+        if let Some(alert) = self.alerts_fired.first() {
+            let text = format!("! {}", truncate(&alert.message, 90));
             let w = self
                 .fonts
                 .measure(FontStyle::Bold, &text, 11.0 * self.scale)
@@ -2518,6 +2684,7 @@ impl App {
             self.paint_close_button(canvas);
         }
         self.paint_notice(canvas);
+        self.paint_alert_toasts(canvas);
         self.paint_tooltip(canvas);
     }
 
@@ -2548,6 +2715,40 @@ impl App {
             false,
             p.theme.fg,
         );
+    }
+
+    fn paint_alert_toasts(&self, canvas: &mut Canvas) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        let s = self.scale;
+        for (toast, rect) in self.toasts.iter().zip(self.toast_rects()) {
+            let mut p = self.painter(&mut *canvas);
+            p.canvas.fill_rounded_rect(rect, 8.0 * s, p.theme.code_bg);
+            p.canvas.fill_rect(
+                Rect::new(rect.x, rect.y + 6.0 * s, 3.0 * s, rect.h - 12.0 * s),
+                p.theme.accent,
+            );
+            p.text(
+                &toast.message,
+                rect.x + 12.0 * s,
+                rect.y + 18.0 * s,
+                10.5,
+                false,
+                p.theme.fg,
+            );
+            if let Some(pid) = toast.pid {
+                let label = format!("pid {pid}");
+                p.text(
+                    &label,
+                    rect.x + rect.w - 62.0 * s,
+                    rect.y + 18.0 * s,
+                    9.0,
+                    false,
+                    p.theme.muted,
+                );
+            }
+        }
     }
 
     fn paint_overlay_body(&self, canvas: &mut Canvas) {
@@ -2598,6 +2799,8 @@ impl App {
                 self.sort_mode == crate::settings::SortMode::Lazy,
                 self.only_my_processes,
                 self.hide_system,
+                self.settings.notifications,
+                self.settings.native_notifications,
             ];
             let mut p = self.painter(&mut *canvas);
             p.panel(panel_r, "Settings");
@@ -2605,6 +2808,7 @@ impl App {
                 ("APPEARANCE", 0),
                 ("STARTUP & UPDATES", 1),
                 ("BEHAVIOUR", 4),
+                ("NOTIFICATIONS", 7),
             ] {
                 let r = rects[first].0;
                 p.section(
@@ -2643,6 +2847,59 @@ impl App {
                 } else {
                     p.toggle(r.right() - 44.0 * s, r.y + 5.0 * s, toggles[*index]);
                 }
+            }
+            return;
+        }
+        if self.alert_edit.is_some() {
+            let s = self.scale;
+            let r = self.alert_edit_rect();
+            let mut p = self.painter(&mut *canvas);
+            let y = p.panel(r, "Alert on this process") + 8.0 * s;
+            p.canvas.fill_rounded_rect(
+                Rect::new(r.x + 12.0 * s, y, r.w - 24.0 * s, 30.0 * s),
+                5.0 * s,
+                p.theme.bg,
+            );
+            let text = self.alert_edit.as_deref().unwrap_or("");
+            p.text(
+                &format!("{text}▌"),
+                r.x + 20.0 * s,
+                y + 20.0 * s,
+                11.0,
+                false,
+                p.theme.fg,
+            );
+            let hint = self
+                .alert_edit_error
+                .as_deref()
+                .unwrap_or("pid:1234@start cpu > 80 for 10s  |  mem, disk.read, threads, handles");
+            p.text(
+                &truncate(hint, 72),
+                r.x + 14.0 * s,
+                y + 42.0 * s,
+                9.5,
+                false,
+                if self.alert_edit_error.is_some() {
+                    p.theme.error
+                } else {
+                    p.theme.muted
+                },
+            );
+            for ((rect, _), label) in self
+                .alert_edit_buttons()
+                .into_iter()
+                .zip(["Save", "Cancel"])
+            {
+                let hover = false;
+                p.row(rect, hover, false);
+                p.text(
+                    label,
+                    rect.x + 16.0 * s,
+                    rect.y + 18.0 * s,
+                    11.0,
+                    true,
+                    p.theme.fg,
+                );
             }
             return;
         }
@@ -2897,7 +3154,16 @@ impl Handler for App {
                 }
             }
             Event::Text(text) => {
-                if let Some(goto) = self.goto.as_mut() {
+                if self.alert_edit.is_some() {
+                    for c in text.chars() {
+                        if !c.is_control() {
+                            if let Some(edit) = self.alert_edit.as_mut() {
+                                edit.push(c);
+                            }
+                        }
+                    }
+                    self.alert_edit_error = None;
+                } else if let Some(goto) = self.goto.as_mut() {
                     for c in text.chars() {
                         if c.is_ascii_digit() {
                             goto.push(c);
@@ -2931,10 +3197,35 @@ impl Handler for App {
                     .into_iter()
                     .find(|(r, _)| r.contains(point))
                     .map(|(_, index)| index);
-                if close_clicked {
+                let toast_clicked = self
+                    .toast_rects()
+                    .into_iter()
+                    .position(|r| r.contains(point));
+                if let Some(index) = toast_clicked {
+                    let toast = self.toasts.remove(index);
+                    // Clicking a toast reveals the process that caused it, using
+                    // pid + start time so a reused PID cannot select the wrong one.
+                    if let (Some(pid), Some(start)) = (toast.pid, toast.start) {
+                        let id = crate::model::ProcessId::new(pid, start);
+                        if self.snapshot.find(&id).is_some() {
+                            self.selection = Some(id);
+                            self.scroll_to_selection();
+                        }
+                    }
+                } else if close_clicked {
                     self.close_overlay();
                 } else if let Some(index) = confirm_clicked {
                     self.apply_confirmation(index == 0);
+                } else if let Some((_, index)) = self
+                    .alert_edit_buttons()
+                    .into_iter()
+                    .find(|(r, _)| r.contains(point))
+                {
+                    if index == 0 {
+                        self.apply_alert_edit();
+                    } else {
+                        self.close_overlay();
+                    }
                 } else if overlay.is_some() && !in_chrome && !inside {
                     // Clicking outside an open popup dismisses it instead of
                     // reaching the process rows underneath.
@@ -3179,6 +3470,19 @@ impl Handler for App {
                 self.tip_text = None;
             }
             Event::MouseUp { .. } => self.scroll_drag = false,
+            #[cfg(any(target_os = "windows", test))]
+            Event::TrayAction(action) => match action {
+                crate::ui::event::TrayAction::Open => host.request_redraw(),
+                crate::ui::event::TrayAction::Pause => {
+                    self.paused = !self.paused;
+                    self.set_notice(if self.paused {
+                        "Updates paused (tray)"
+                    } else {
+                        "Updates resumed (tray)"
+                    });
+                }
+                crate::ui::event::TrayAction::Quit => host.quit(),
+            },
             Event::CloseRequested => host.quit(),
             #[cfg(any(target_os = "windows", target_os = "macos", test))]
             _ => {}
@@ -3259,6 +3563,21 @@ impl Handler for App {
 
     fn initial_window(&self) -> Option<WindowGeometry> {
         self.session.geometry
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn start_hidden(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.start_minimized
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     fn grip_at(&self, _x: f32, _y: f32, band: f32) -> f32 {
@@ -3887,6 +4206,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let mut out = "out.ppm".to_owned();
     let mut width = 1280usize;
     let mut height = 720usize;
+    let mut alert_count = 0usize;
     for item in spec {
         if let Some(v) = item.strip_prefix("source=") {
             source_name = v.into();
@@ -3898,6 +4218,9 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         }
         if let Some(v) = item.strip_prefix("theme=") {
             theme = v.into();
+        }
+        if let Some(v) = item.strip_prefix("alerts=") {
+            alert_count = v.parse().unwrap_or(0);
         }
         if !item.contains('=') {
             out = item.clone();
@@ -3953,7 +4276,14 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     app.sort = SortKey::Cpu;
     app.sort_ascending = false;
     app.selection = None;
-    app.paused = false;
+    for _ in 0..alert_count.min(4) {
+        app.toasts.push(AlertToast {
+            message: "browser: cpu > 80% (now 95.0%)".to_owned(),
+            ticks: 180,
+            pid: Some(100),
+            start: Some(2000),
+        });
+    }
     let (render_theme, choice) = match theme.as_str() {
         "light" => (Theme::light(), crate::settings::ThemeChoice::Light),
         "medium" => (Theme::medium(), crate::settings::ThemeChoice::Medium),
@@ -4392,6 +4722,91 @@ mod tests {
         assert_eq!(app.settings.only_my_processes, app.only_my_processes);
         app.run_settings_action(6);
         assert_eq!(app.settings.hide_system, app.hide_system);
+    }
+
+    #[test]
+    fn alert_editor_persists_a_rule_and_reloads_it() {
+        let mut app = app();
+        app.alert_edit = Some("unit: cpu.total > 1 for 1s".to_owned());
+        app.apply_alert_edit();
+        assert!(app.alert_edit_error.is_none());
+        let rules = crate::alert::load_in(None).unwrap();
+        assert!(rules.iter().any(|rule| rule.name == "unit"));
+        assert!(app.alert_rules.iter().any(|rule| rule.name == "unit"));
+        // The same name is replaced, not duplicated.
+        app.alert_edit = Some("unit: cpu.total > 2".to_owned());
+        app.apply_alert_edit();
+        let rules = crate::alert::load_in(None).unwrap();
+        assert_eq!(rules.iter().filter(|rule| rule.name == "unit").count(), 1);
+    }
+
+    #[test]
+    fn alert_editor_shows_inline_errors() {
+        let mut app = app();
+        app.alert_edit = Some("bad: bogus > 5".to_owned());
+        app.apply_alert_edit();
+        assert!(app.alert_edit.is_some());
+        assert!(app.alert_edit_error.is_some());
+        app.alert_edit = Some("two: cpu.total > 1\nmore: cpu.total > 2".to_owned());
+        app.apply_alert_edit();
+        assert!(app.alert_edit_error.is_some());
+    }
+
+    #[test]
+    fn context_menu_presets_an_alert_for_the_clicked_process() {
+        let mut app = app();
+        let id = app.snapshot.processes[0].id;
+        app.menu = Some(MenuState {
+            id,
+            x: 100.0,
+            y: 100.0,
+        });
+        let mut host = NullHost::default();
+        app.run_menu_action(6, &mut host);
+        let rule = app.alert_edit.as_deref().unwrap();
+        assert!(rule.contains(&format!("pid:{}@{}", id.pid, id.start)));
+        assert!(rule.contains("cpu > 80"));
+    }
+
+    #[test]
+    fn alert_toasts_age_and_click_selects_the_process() {
+        let mut app = app();
+        let id = app.snapshot.processes[0].id;
+        app.toasts.push(AlertToast {
+            message: "hot: cpu > 80".to_owned(),
+            ticks: 2,
+            pid: Some(id.pid),
+            start: Some(id.start),
+        });
+        let mut host = NullHost::default();
+        app.on_event(Event::Tick, &mut host);
+        assert_eq!(app.toasts[0].ticks, 1);
+        let rect = app.toast_rects()[0];
+        let point = crate::gfx::geom::Point {
+            x: rect.x + rect.w / 2.0,
+            y: rect.y + rect.h / 2.0,
+        };
+        app.on_event(
+            Event::MouseDown {
+                x: point.x,
+                y: point.y,
+                button: MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.selection, Some(id));
+    }
+
+    #[test]
+    fn notification_settings_toggle() {
+        let mut app = app();
+        let before = app.settings.notifications;
+        app.run_settings_action(7);
+        assert_eq!(app.settings.notifications, !before);
+        let before_native = app.settings.native_notifications;
+        app.run_settings_action(8);
+        assert_eq!(app.settings.native_notifications, !before_native);
     }
 
     #[test]

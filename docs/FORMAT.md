@@ -12,8 +12,8 @@ Every CLI command honours `--config-dir`, including `settings` and the `tame` re
 
 | File | Purpose |
 |------|---------|
-| `manager.cfg` | `key = value` lines: `launch_at_login`, `start_minimized`, `refresh_ms`, `cpu_convention`, `sort_mode`, `only_my_processes`, `hide_system`, `theme`, `auto_update`. |
-| `alerts.cfg` | Threshold rules, one per line, e.g. `cpu.total > 90 for 30s`, `mem.available < 1g`. Off by default. |
+| `manager.cfg` | `key = value` lines: `launch_at_login`, `start_minimized`, `refresh_ms`, `cpu_convention`, `sort_mode`, `only_my_processes`, `hide_system`, `theme`, `auto_update`, `notifications`, `native_notifications`. |
+| `alerts.cfg` | Threshold rules: `name: subject > value [for 30s] [every 2m]`. Off by default. |
 | `session.txt` | Window geometry, active tab, sort column, filter text and selection identity. |
 | `audit.log` | Append-only action log (see below). |
 | `*.manager.json` | Saved snapshots (see below). |
@@ -102,6 +102,30 @@ Rules:
   not re-emitted; a round trip through this version is lossy for newer fields.
 - Inputs are bounded: JSON nesting is limited to 64 levels and snapshot files to 16 MiB.
 - Snapshot files may be opened on another OS: the capabilities list says what the writer knew.
+
+## Alert rules (`alerts.cfg`)
+
+One rule per line, blank lines and `#` comments ignored:
+
+```text
+name: subject > value [for 30s] [every 2m]
+hot: cpu.total > 90 for 30s
+low: mem.available < 1g
+chrome: proc:chrome.exe mem > 4g for 60s
+io: pid:1234@1765123200000 disk.read > 10m
+```
+
+- Operators: `>` (over) and `<` (under). Sizes accept `k`, `m`, `g`; durations accept `s`,
+  `m`, `h`. `for` defaults to 0 s, `every` to 60 s.
+- System subjects: `cpu.total`, `mem.used`, `mem.available`, `swap.used`, `disk.read`,
+  `disk.write`, `net.rx`, `net.tx`.
+- Process subjects: `pid:N@start` (recommended), `pid:N`, `proc:name` followed by one of
+  `cpu`, `cpu.time`, `mem`, `mem.virtual`, `disk.read`, `disk.write`, `threads`, `handles`,
+  `age`.
+- Unsupported subjects (per-process GPU/network, system GPU, etc.) are rejected with a
+  line-numbered parse error. An unavailable sampled metric never fires.
+- `manager alerts list|add|remove|explain|check --json` manages rules for agents; `manager
+  notify <message>` sends a best-effort native toast.
 
 ## Exports
 
