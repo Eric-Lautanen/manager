@@ -342,6 +342,7 @@ pub struct App {
     expanded: std::collections::HashSet<String>,
     smooth_cpu: std::collections::HashMap<ProcessId, f32>,
     smooth_system_cpu: Option<f32>,
+    pending_snapshot: Option<Snapshot>,
     selection: Option<ProcessId>,
     search: String,
     search_focus: bool,
@@ -444,6 +445,7 @@ impl App {
             expanded: std::collections::HashSet::new(),
             smooth_cpu: std::collections::HashMap::new(),
             smooth_system_cpu: None,
+            pending_snapshot: None,
             selection: None,
             search: String::new(),
             search_focus: false,
@@ -809,9 +811,12 @@ impl App {
         }
         // Freeze while the pointer is over the list, while Ctrl is held (the familiar
         // Task Manager gesture), or while explicitly paused.
+        if let Some(snap) = latest {
+            self.pending_snapshot = Some(snap);
+        }
         let mut changed = false;
-        if !self.paused && !self.hover_list && !self.ctrl_held {
-            if let Some(snap) = latest {
+        if !self.paused && !self.hover_list && !self.ctrl_held && self.menu.is_none() {
+            if let Some(snap) = self.pending_snapshot.take() {
                 self.snapshot = snap;
                 changed = true;
             }
@@ -1375,6 +1380,8 @@ impl App {
             "frozen (hover)"
         } else if self.ctrl_held {
             "frozen (Ctrl)"
+        } else if self.menu.is_some() {
+            "frozen (menu)"
         } else {
             "live"
         };
@@ -1794,19 +1801,15 @@ impl Handler for App {
                         }
                     }
                 } else if y <= titlebar::HEIGHT * self.scale {
+                    // Any click on the title bar drops the row highlight and the menu.
+                    self.selection = None;
+                    self.menu = None;
                     let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
                     match titlebar::hit_test(&lay, x, y) {
-                        TitleHit::Tab(i) => {
-                            self.set_tab(Tab::from_index(i));
-                            self.selection = None;
-                            self.menu = None;
-                        }
+                        TitleHit::Tab(i) => self.set_tab(Tab::from_index(i)),
                         TitleHit::Search => self.search_focus = true,
-                        TitleHit::Drag => {
-                            self.selection = None;
-                            self.menu = None;
-                        }
+                        TitleHit::Drag => {}
                         TitleHit::Minimize => host.minimize(),
                         TitleHit::Maximize => host.toggle_maximize(),
                         TitleHit::Close => host.quit(),
@@ -2492,6 +2495,30 @@ mod tests {
             &mut host,
         );
         assert!(!app.ctrl_held);
+    }
+
+    #[test]
+    fn an_open_menu_freezes_the_list_until_it_closes() {
+        let snapshot = make_source("fake:steady").unwrap().sample().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(snapshot.clone(), Vec::new(), rx, "fake:steady".into());
+        let mut host = NullHost::default();
+        let mut changed = snapshot.clone();
+        changed.processes[0].cpu_pct = Metric::Value(99.0);
+        tx.send(changed).unwrap();
+
+        let id = snapshot.processes[0].id;
+        app.menu = Some(MenuState {
+            id,
+            x: 100.0,
+            y: 100.0,
+        });
+        app.on_tick(&mut host);
+        assert_ne!(app.snapshot.processes[0].cpu_pct, Metric::Value(99.0));
+
+        app.menu = None;
+        app.on_tick(&mut host);
+        assert_eq!(app.snapshot.processes[0].cpu_pct, Metric::Value(99.0));
     }
 
     #[test]

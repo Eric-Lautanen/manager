@@ -188,6 +188,14 @@ commandments: when we deviate, we say why here.
 - **Race:** `audit.log` appends now take an advisory `audit.lock`, so the GUI worker and separate
   CLI processes cannot interleave records or race a rotation.
 
+## 2026-12-07 — menu freeze and selection clearing
+
+- While the cursor-side action menu is open the list stays frozen; snapshots that arrive during
+  the freeze are held in a single pending slot and applied when the menu closes, rather than
+  dropped. The status line says `frozen (menu)`.
+- Any click in the title bar (including the filter box) clears the row highlight and closes the
+  menu, as do header clicks and Esc.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

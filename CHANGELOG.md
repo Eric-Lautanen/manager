@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — menu freeze
+
+- The process list stays frozen while the action menu is open and applies held snapshots on close.
+- Title-bar clicks clear the row highlight and close the menu.
+
 ## Unreleased — filter, responsiveness and performance
 
 - Filter box moved into the title bar; header/title clicks and Esc clear row selection.
