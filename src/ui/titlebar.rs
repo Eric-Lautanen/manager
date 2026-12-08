@@ -44,6 +44,8 @@ pub enum TitleHit {
     TabClose(usize),
     /// The filter box on the right side of the bar.
     Search,
+    /// Relaunch with administrator privileges (UAC shield).
+    Shield,
     Minimize,
     Maximize,
     Close,
@@ -58,6 +60,8 @@ pub struct Layout {
     pub closes: Vec<Rect>,
     /// The + that opens a file in a new tab.
     pub search: Rect,
+    /// Elevation (UAC shield) button, left of the window controls.
+    pub shield: Rect,
     pub min: Rect,
     pub max: Rect,
     pub close: Rect,
@@ -67,9 +71,9 @@ pub struct Layout {
 pub fn layout(fonts: &FontSystem, names: &[(String, bool)], width: f32, scale: f32) -> Layout {
     let bar_h = HEIGHT * scale;
     let size = 12.0 * scale;
-    let min_x = width - 3.0 * BTN_W * scale;
+    let cluster_x = width - 4.0 * BTN_W * scale;
     let search_w = (SEARCH_W * scale).min((width * 0.30).max(60.0));
-    let search_x = (min_x - SEARCH_GAP * scale - search_w).max(0.0);
+    let search_x = (cluster_x - SEARCH_GAP * scale - search_w).max(0.0);
     let search = Rect::new(
         search_x,
         ((bar_h - 22.0 * scale) / 2.0).round(),
@@ -112,6 +116,7 @@ pub fn layout(fonts: &FontSystem, names: &[(String, bool)], width: f32, scale: f
         saves: Vec::new(),
         closes: Vec::new(),
         search,
+        shield: Rect::new(width - 4.0 * BTN_W * scale, 0.0, BTN_W * scale, bar_h),
         min: Rect::new(width - 3.0 * BTN_W * scale, 0.0, BTN_W * scale, bar_h),
         max: Rect::new(width - 2.0 * BTN_W * scale, 0.0, BTN_W * scale, bar_h),
         close: Rect::new(width - BTN_W * scale, 0.0, BTN_W * scale, bar_h),
@@ -233,9 +238,15 @@ pub fn paint(
             lay.search.w,
             scale.max(1.0),
         ),
-        theme.rule,
+        if search.focused {
+            theme.accent
+        } else {
+            theme.rule
+        },
     );
-    let shown = if search.text.is_empty() {
+    let shown = if search.text.is_empty() && search.focused {
+        "▌ filter  /".to_owned()
+    } else if search.text.is_empty() {
         "filter  /".to_owned()
     } else if search.focused {
         format!("{}▌", search.text)
@@ -272,6 +283,9 @@ pub fn paint(
             Color::rgba(theme.error.r, theme.error.g, theme.error.b, 200),
         );
     }
+    if hover == Some(TitleHit::Shield) {
+        canvas.fill_rect(lay.shield, hover_fill);
+    }
     let cy = lay.bar.h / 2.0;
     let t = scale.max(1.0).round();
     // minimize: horizontal dash
@@ -296,6 +310,32 @@ pub fn paint(
         theme.fg
     };
     paint_x(canvas, lay.close, 10.0 * scale, t, close_color);
+    // shield: bars tapering to a point — the UAC silhouette, drawn from rects
+    // like the other chrome so it stays font-independent.
+    let shield_color = if hover == Some(TitleHit::Shield) {
+        theme.accent
+    } else {
+        theme.fg
+    };
+    let sx = lay.shield.x + lay.shield.w / 2.0;
+    // Contiguous bars: straight shoulders for the upper half, then a solid
+    // taper to the point — a filled UAC shield, not a striped funnel.
+    for i in 0..8 {
+        let w = if i < 4 {
+            12.0 * scale
+        } else {
+            (12.0 - (i - 3) as f32 * 3.0).max(1.0) * scale
+        };
+        canvas.fill_rect(
+            Rect::new(
+                sx - w / 2.0,
+                cy - 8.0 * scale + i as f32 * 2.0 * scale,
+                w,
+                2.0 * scale,
+            ),
+            shield_color,
+        );
+    }
     canvas.set_clip(None);
 }
 
@@ -333,6 +373,9 @@ pub fn hit_test(lay: &Layout, x: f32, y: f32) -> TitleHit {
     if lay.min.contains(p) {
         return TitleHit::Minimize;
     }
+    if lay.shield.contains(p) {
+        return TitleHit::Shield;
+    }
     // Tabs are switch-only: no close buttons and no new-tab plus.
     if lay.search.contains(p) {
         return TitleHit::Search;
@@ -360,7 +403,7 @@ mod tests {
             let lay = layout(&fonts, &names, width, 1.0);
             for tab in &lay.tabs {
                 assert!(
-                    tab.right() <= lay.min.x + 0.5,
+                    tab.right() <= lay.shield.x + 0.5,
                     "tab overlaps window buttons"
                 );
                 let hit = hit_test(&lay, tab.x + 4.0, tab.y + 4.0);
@@ -393,5 +436,27 @@ mod tests {
             hit_test(&lay, lay.min.x + 2.0, lay.min.y + 2.0),
             TitleHit::Minimize
         );
+        assert_eq!(
+            hit_test(&lay, lay.shield.x + 2.0, lay.shield.y + 2.0),
+            TitleHit::Shield
+        );
+    }
+
+    #[test]
+    fn shield_sits_left_of_the_window_buttons_and_before_the_filter() {
+        let fonts = FontSystem::load_embedded();
+        let names: Vec<(String, bool)> = ["Processes", "Performance"]
+            .iter()
+            .map(|n| (n.to_string(), false))
+            .collect();
+        for width in [640.0, 900.0, 1280.0] {
+            let lay = layout(&fonts, &names, width, 1.0);
+            assert!(lay.shield.right() <= lay.min.x + 0.5);
+            assert!(lay.search.right() <= lay.shield.x + 0.5);
+            assert_eq!(
+                hit_test(&lay, lay.shield.x + 2.0, lay.shield.y + 2.0),
+                TitleHit::Shield
+            );
+        }
     }
 }

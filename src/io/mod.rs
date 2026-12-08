@@ -15,6 +15,15 @@ pub fn config_dir(override_dir: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir;
     }
+    // Unit tests must never read or write the user's real settings, session or audit
+    // log. A single per-process directory keeps them hermetic even when tests run in
+    // parallel and one of them persists a changed theme.
+    #[cfg(test)]
+    {
+        if let Some(dir) = test_config_dir() {
+            return dir;
+        }
+    }
     if let Ok(dir) = std::env::var("MANAGER_CONFIG_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
@@ -148,6 +157,25 @@ impl AuditLog {
             Err(e) => Err(e),
         }
     }
+}
+
+#[cfg(test)]
+fn test_config_dir() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    Some(
+        DIR.get_or_init(|| {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let dir =
+                std::env::temp_dir().join(format!("manager-test-{}-{unique}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone(),
+    )
 }
 
 #[cfg(test)]

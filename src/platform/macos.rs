@@ -481,6 +481,15 @@ impl Host for MacHost {
             msg1::<Id, ()>(state().app, sel("terminate:"), null_mut());
         }
     }
+    fn elevate(&mut self) -> std::result::Result<(), String> {
+        // macOS has no supported in-place elevation and we do not ship a
+        // privileged helper or a setuid binary. Relaunching through an AppleScript
+        // admin prompt would need a helper we deliberately do not have.
+        Err("elevated relaunch is not supported on macOS; start manager with elevated privileges manually".into())
+    }
+    fn is_elevated(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------- helpers

@@ -231,6 +231,80 @@ commandments: when we deviate, we say why here.
   the row offset advancing) and a unit test that a wheel on the 5,000-process fake source
   moves `ScrollState::target` and then `offset`.
 
+## 2026-12-08 — popup controls and filter feedback
+
+- **Filter box:** clicks and typing work (verified with real Win32 events); it now shows a caret
+  and an accent underline when focused even while empty, so the focus state is visible.
+- **Popups:** every overlay (action menu, settings, goto, palette, about, help, why, slow,
+  detail and the kill confirmation) has a themed `×` close button, with hover feedback.
+- **Kill confirmation:** real `Confirm` / `Cancel` buttons in addition to Enter/N/Esc, with
+  hover states.
+- **Footer buttons:** active state uses the current theme's accent and the theme button shows
+  the persisted theme name; hover states are theme-aware.
+- **Text overlays:** Help, Why-is-it-slow, Why-is-this-running and Details were loose text drawn
+  over the table, which made Help look like the button did nothing. They are now titled centered
+  panels with a shared geometry used by both the painter and the close-button hit region.
+- **Modal clicks:** a content click outside an open popup dismisses it; a click on a popup body is
+  absorbed so it can no longer open a process menu behind the panel; title bar and footer stay
+  clickable while a popup is open. Escape now clears About and Settings as well as the four text
+  panels.
+- **Close glyph:** the font's `×` is thin and off-centre, so popup close buttons draw the same
+  two-bar × as the window chrome (see `docs/EDITOR_FINDINGS.md`).
+- **Verification:** reproduced with real Win32 clicks/keys against the window — Help opens and its
+  × closes it, Settings opens and its × closes it, the filter shows a caret and typed text, the
+  kill modal shows Confirm/Cancel, and the process context menu shows its ×. Regression tests
+  cover menu close, Escape, outside-click dismissal, body-click absorption and panel geometry.
+
+## 2026-12-08 — dashboard, shared widgets and elevation
+
+- **Shared widgets (`src/ui/panel.rs`):** one `Painter` wraps `Canvas`/`FontSystem`/`Theme`/
+  `scale` and draws panel headers, section captions, key badges, toggle switches, status
+  pills, metric cards, time-series graphs and per-core bars. Keeping it in `ui/` stops
+  `app/mod.rs` from growing and makes every surface look like one app. Every primitive is
+  rects/segments/text — no new dependencies, no per-frame allocation beyond the small
+  history vectors (max 240 points per series).
+- **Popups:** Settings gained a header, three section captions and on/off switches; Help is a
+  two-column shortcut reference with right-aligned key badges; About, goto, palette, kill
+  confirmation and the context menu now use the same header strip. The context menu header
+  shows the process name and puts the `1`–`6` shortcut badges at the right of each row, so
+  the close button no longer overlaps an action.
+- **Popups are modal:** a content click outside dismisses; a click on a panel body is
+  absorbed; title bar and footer stay live (verified with real Win32 clicks). `run_footer_action`
+  clears other popups so clicking About while Help is open actually shows About.
+- **Connections tab:** summary pills (total / TCP / UDP / established / listening), a column
+  header with a rule, alternating rows and state pills. Rows are clipped to the viewport with
+  an honest "showing N of M" line rather than overflowing.
+- **Performance tab:** four headline cards, two gridded/area-filled graphs (CPU 0–100%,
+  memory 0–total), per-core usage bars and a compact info/ledger line. `HistoryPoint` only
+  carries CPU, memory, disk-read and net-rx, so disk/network cards show `no data` and core
+  bars show an empty track when the OS reports no rates — the display does not invent values.
+  No model or sampler change was needed; the golden render still has exactly two history
+  points and remains deterministic.
+- **Elevation shield (user-requested scope change):** AGENTS.md recorded privileges/elevation
+  as "out of scope for now"; the user explicitly asked for a shield button, so this is a
+  deliberate amendment, not a guess. A Windows process **cannot** be elevated in place, so
+  `WinHost::elevate` calls `ShellExecuteW` with the `runas` verb on `current_exe()`; only a
+  return above 32 (success) makes the app quit. A declined UAC prompt or another failure
+  leaves the instance running and shows a toast. `WinHost::is_elevated` reads the real
+  `TokenElevation` from the process token (`OpenProcessToken`/`GetTokenInformation`); an
+  already-elevated instance reports that instead of spawning a duplicate.
+  - macOS and Linux return an explicit `Err`; we do not silently spawn `pkexec`/`sudo`/
+    `osascript`, ship a setuid helper, or run an always-elevated service. ROADMAP §5.7.2's
+    `pkexec`/macOS-admin-prompt ideas remain open questions (display-environment caveats on
+    Wayland, no polkit agent, no tty). Honest limitation: those two OSes cannot use the
+    shield to become admin; start `manager` elevated manually.
+  - The relaunch does not forward the original argv (a GUI launch has none in practice) and
+    does not persist an "elevated" flag; elevation lasts exactly until that new process
+    exits. This is unverified on macOS/Linux and documented rather than claimed working.
+  - The Windows UAC path was verified by unit tests on `NullHost` (success, declined prompt,
+    already elevated) and by reading the hand-bound FFI, but was **not** exercised by clicking
+    the shield in a live GUI run — doing so raises a real UAC dialog and would close the test
+    instance. Treat the interactive UAC prompt as unverified on this machine.
+- **Test hermeticity:** `io::config_dir` now redirects to a private per-process temp dir under
+  `cfg(test)`, so unit tests can no longer read or write the user's real `manager.cfg`,
+  `session.txt` or `audit.log`. The theme cycle test starts from an explicit dark theme rather
+  than the ambient OS preference.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

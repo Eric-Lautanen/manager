@@ -8,6 +8,12 @@ The window has flat, tree and app-group process views, a live summary strip, bou
 graphs, a filter/query box, a command palette (`Ctrl+K`), keyboard controls and a calm dark/light
 theme. Destructive actions always confirm first and are recorded in a capped audit log.
 
+The shield button in the title bar requests administrator rights: on Windows it shows a UAC
+prompt, starts a new elevated instance and closes this one (a process cannot be elevated in
+place). A declined prompt is reported and the running window stays. On macOS and Linux the
+button reports that an elevated relaunch is unsupported — start `manager` elevated manually
+there; see [docs/DECISIONS.md](docs/DECISIONS.md) for the per-OS caveats.
+
 Status: Phase 0 (foundations). The CLI works today; the custom-rendered GUI arrives in Phase 1.
 See [ROADMAP.md](ROADMAP.md), [docs/METRICS.md](docs/METRICS.md) for metric definitions and
 [docs/FORMAT.md](docs/FORMAT.md) for file formats.

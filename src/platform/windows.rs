@@ -776,6 +776,16 @@ mod ffi {
             data: *mut c_void,
             size: *mut u32,
         ) -> i32;
+        #[link_name = "OpenProcessToken"]
+        pub fn open_process_token(process: Handle, access: u32, token: *mut Handle) -> i32;
+        #[link_name = "GetTokenInformation"]
+        pub fn get_token_information(
+            token: Handle,
+            class: u32,
+            info: *mut c_void,
+            info_len: u32,
+            returned_len: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "comdlg32")]
@@ -1130,6 +1140,39 @@ impl Host for WinHost {
         // SAFETY: hand-bound OS call copied from editor commit ea6672b78ebdf168c55c42338df7cebbd4a6a6ae; its FFI is audited in docs/EDITOR_FINDINGS.md.
         unsafe { destroy_window(self.hwnd) };
     }
+    fn elevate(&mut self) -> std::result::Result<(), String> {
+        // A Windows process cannot be elevated in place: `runas` starts a new
+        // process under the elevated token and this one quits afterwards.
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot locate our own executable: {e}"))?;
+        let file = wide(&exe.to_string_lossy());
+        let verb = wide("runas");
+        // SAFETY: hand-bound OS call copied from editor commit ea6672b78ebdf168c55c42338df7cebbd4a6a6ae; its FFI is audited in docs/EDITOR_FINDINGS.md.
+        // ShellExecuteW only reads the NUL-terminated strings. A return above
+        // 32 means success; anything else is an error code such as a declined
+        // UAC prompt (ERROR_CANCELLED), in which case we must NOT quit.
+        let result = unsafe {
+            shell_execute_w(
+                self.hwnd,
+                verb.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOW,
+            )
+        };
+        if (result as usize) > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "elevation declined or unavailable (ShellExecuteW returned {})",
+                result as usize
+            ))
+        }
+    }
+    fn is_elevated(&self) -> bool {
+        process_is_elevated()
+    }
     fn open_file_dialog(&mut self) -> Option<std::path::PathBuf> {
         // SAFETY: hand-bound OS call copied from editor commit ea6672b78ebdf168c55c42338df7cebbd4a6a6ae; its FFI is audited in docs/EDITOR_FINDINGS.md.
         unsafe {
@@ -1318,6 +1361,34 @@ fn trim_working_set() {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// True when this process holds an elevated token. `GetCurrentProcess()` is the
+/// pseudo-handle `(HANDLE)-1`, so it needs no import. A process started by a
+/// standard user — or with UAC disabled — simply reports `false`.
+fn process_is_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+    let mut token: Handle = null_mut();
+    // SAFETY: `open_process_token` only writes the token handle; the
+    // TOKEN_ELEVATION structure is a single DWORD written into an aligned i32
+    // of the correct size. The token is always closed before returning.
+    unsafe {
+        if open_process_token(-1isize as *mut c_void, TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: i32 = 0;
+        let mut returned: u32 = 0;
+        let ok = get_token_information(
+            token,
+            TOKEN_ELEVATION,
+            &mut elevation as *mut i32 as *mut c_void,
+            4,
+            &mut returned,
+        );
+        close_handle(token);
+        ok != 0 && elevation != 0
+    }
 }
 
 /// Read-only view of a file that lives as long as the process (see
@@ -2844,6 +2915,7 @@ mod tests {
         assert_eq!(nc_code(TitleHit::Minimize), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Close), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Search), Some(HTCLIENT));
+        assert_eq!(nc_code(TitleHit::Shield), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Tab(0)), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::TabClose(0)), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Drag), None);

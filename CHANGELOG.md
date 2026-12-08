@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — dashboard, polished popups and elevation shield
+
+- New `ui::panel` widget module: shared panel headers, section captions, key badges, toggle
+  switches, status pills, metric cards, time-series graphs and per-core bars.
+- Settings is now a titled panel with grouped sections and real on/off switches; Help is a
+  two-column shortcut reference with key badges. About, palette, goto, confirm and the context
+  menu share the same panel chrome.
+- Connections is a real table with summary pills, column headers, alternating rows and state
+  pills. Performance is a dashboard with four metric cards, two gridded history graphs,
+  per-core bars and a compact info line.
+- Title-bar shield button: relaunches elevated via UAC on Windows and quits this instance;
+  declined prompts and unsupported platforms report a toast instead of quitting. Already-elevated
+  instances say so. Unit tests cover all four paths.
+- Unit tests no longer read or write the user's real config directory.
+- Footer buttons now work while a popup is open, and clicking one replaces the current popup.
+
+## Unreleased — popup polish
+
+- Visible filter focus, close buttons on every popup, and Confirm/Cancel buttons on the kill modal.
+- Active/hover theme-aware footer buttons; theme name shown on the theme button.
+- Help, Why, Slow and Details are now titled panels instead of loose text over the table.
+- Popups are modal: a click outside dismisses them, a click on a panel cannot select a row behind
+  it, and Escape closes About and Settings too. Close buttons use the same bar-drawn × as the
+  window chrome.
+- Verified every popup with real Win32 clicks/keys (help, settings, filter, confirm, context menu).
+
 ## Unreleased — scrolling
 
 - Wheel glides and scrollbar-thumb drags now repaint every frame; verified with a real wheel

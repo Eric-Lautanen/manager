@@ -853,6 +853,14 @@ impl Host for XHost {
             XFlush(x.d);
         }
     }
+    fn elevate(&mut self) -> std::result::Result<(), String> {
+        // `pkexec`/`sudo` need a display environment we cannot guarantee
+        // (Wayland, no polkit agent, no tty). We do not spawn them silently.
+        Err("elevated relaunch is not supported on Linux; start manager with elevated privileges manually".into())
+    }
+    fn is_elevated(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------- helpers

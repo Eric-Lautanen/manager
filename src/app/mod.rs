@@ -20,6 +20,7 @@ use crate::sys::make_source;
 use crate::time::{Clock, FakeClock, SystemClock};
 use crate::ui::event::{Event, Key, Modifiers, MouseButton, WindowGeometry};
 use crate::ui::keymap;
+use crate::ui::panel::{self, Painter};
 use crate::ui::titlebar::{self, TitleHit};
 use std::cell::Cell;
 use std::fs;
@@ -207,6 +208,46 @@ struct PendingKill {
 
 const MENU_ITEM_H: f32 = 28.0;
 const FOOTER_LABELS: [&str; 4] = ["? Help", "i About", "◐ Theme", "⚙ Settings"];
+
+/// `caption -> (key, description)`. Two columns: the first two sections on
+/// the left, ACTIONS on the right.
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 3] = [
+    (
+        "NAVIGATION",
+        &[
+            ("/", "Filter processes"),
+            ("↑ / ↓", "Move selection"),
+            ("Enter", "Process details"),
+            ("Space", "Pause / resume"),
+            ("] / [", "Sort columns"),
+            ("r", "Reverse sort"),
+            ("Ctrl+1/2", "Switch tab"),
+            ("F5", "Refresh now"),
+        ],
+    ),
+    (
+        "DISPLAY",
+        &[
+            ("Ctrl+T", "Cycle theme"),
+            ("F1", "Help"),
+            ("F2", "About"),
+            ("Esc", "Close popup"),
+        ],
+    ),
+    (
+        "ACTIONS",
+        &[
+            ("Delete", "End task"),
+            ("Shift+Delete", "Force kill"),
+            ("s", "Suspend / resume"),
+            ("p", "Lower / restore priority"),
+            ("w", "Why is this running?"),
+            ("Ctrl+G", "Go to PID or port"),
+            ("Ctrl+K", "Command palette"),
+            ("Ctrl+Q", "Quit"),
+        ],
+    ),
+];
 const MENU_ITEMS: [&str; 6] = [
     "End task",
     "Force kill",
@@ -220,6 +261,20 @@ struct MenuState {
     id: ProcessId,
     x: f32,
     y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overlay {
+    Menu,
+    Settings,
+    Goto,
+    Palette,
+    About,
+    Confirm,
+    Why,
+    Slow,
+    Help,
+    Detail,
 }
 
 #[derive(Clone, Copy)]
@@ -371,6 +426,10 @@ pub struct App {
     show_settings: bool,
     footer_hover: Option<usize>,
     settings_hover: Option<usize>,
+    hover_close: bool,
+    hover_confirm: Option<usize>,
+    /// Short-lived message (text, heartbeats left) shown as a toast.
+    notice: Option<(String, u32)>,
     settings: crate::settings::Settings,
     palette_open: bool,
     palette_query: String,
@@ -480,6 +539,9 @@ impl App {
             show_settings: false,
             footer_hover: None,
             settings_hover: None,
+            hover_close: false,
+            hover_confirm: None,
+            notice: None,
             settings: settings.clone(),
             palette_open: false,
             palette_query: String::new(),
@@ -795,6 +857,13 @@ impl App {
 
     fn on_tick(&mut self, host: &mut dyn Host) {
         let mut changed = false;
+        if let Some((text, ticks)) = self.notice.take() {
+            let next = ticks.saturating_sub(1);
+            if next > 0 {
+                self.notice = Some((text, next));
+            }
+            changed = true;
+        }
         self.mouse_idle_ticks += 1;
         // No MouseMove arrives once the pointer leaves the window; clear the hover freeze
         // after a few heartbeats so live updates resume.
@@ -989,14 +1058,55 @@ impl App {
         let Some(menu) = &self.menu else {
             return Vec::new();
         };
-        let w = 210.0 * self.scale;
+        let w = 230.0 * self.scale;
         let item_h = MENU_ITEM_H * self.scale;
-        let h = MENU_ITEMS.len() as f32 * item_h;
+        let header = panel::HEADER_H * self.scale;
+        let h = MENU_ITEMS.len() as f32 * item_h + header;
         let x = menu.x.min(self.width - w - 4.0).max(4.0);
         let y = menu.y.min(self.height - h - 4.0).max(4.0);
         (0..MENU_ITEMS.len())
-            .map(|i| (Rect::new(x, y + i as f32 * item_h, w, item_h), i))
+            .map(|i| (Rect::new(x, y + header + i as f32 * item_h, w, item_h), i))
             .collect()
+    }
+
+    fn menu_panel_rect(&self) -> Option<Rect> {
+        let rects = self.menu_rects();
+        let r = rects.first()?.0;
+        Some(Rect::new(
+            r.x,
+            r.y - panel::HEADER_H * self.scale,
+            r.w,
+            rects.len() as f32 * MENU_ITEM_H * self.scale + panel::HEADER_H * self.scale,
+        ))
+    }
+
+    fn goto_rect(&self) -> Rect {
+        let s = self.scale;
+        let w = 360.0 * s;
+        let h = 96.0 * s;
+        Rect::new((self.width - w) / 2.0, 60.0 * s, w, h)
+    }
+
+    fn palette_rect(&self) -> Rect {
+        let s = self.scale;
+        let w = 440.0 * s;
+        let shown = self.palette_matches().len().min(9);
+        let h = (34.0 + 34.0 + shown as f32 * 24.0 + 28.0) * s;
+        Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
+    }
+
+    fn about_rect(&self) -> Rect {
+        let s = self.scale;
+        let w = 480.0 * s;
+        let h = 244.0 * s;
+        Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
+    }
+
+    fn confirm_rect(&self) -> Rect {
+        let s = self.scale;
+        let w = 480.0 * s;
+        let h = 216.0 * s;
+        Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
     }
 
     fn run_menu_action(&mut self, index: usize, host: &mut dyn Host) {
@@ -1240,6 +1350,8 @@ impl App {
                 self.show_detail = false;
                 self.show_why = false;
                 self.show_slow = false;
+                self.show_about = false;
+                self.show_settings = false;
                 self.selection = None;
                 self.menu = None;
                 self.hover_menu = None;
@@ -1287,29 +1399,54 @@ impl App {
     }
 
     fn settings_labels(&self) -> Vec<String> {
-        let on = |value: bool| if value { "on" } else { "off" };
-        vec![
-            format!("Theme: {:?}", self.settings.theme),
-            format!("Launch at login: {}", on(self.settings.launch_at_login)),
-            format!("Auto update: {}", on(self.settings.auto_update)),
-            format!("Start minimized: {}", on(self.settings.start_minimized)),
-            format!(
-                "Lazy sort: {}",
-                on(self.sort_mode == crate::settings::SortMode::Lazy)
-            ),
-            format!("Only my processes: {}", on(self.only_my_processes)),
-            format!("Hide system: {}", on(self.hide_system)),
+        [
+            "Theme",
+            "Launch at login",
+            "Auto update",
+            "Start minimized",
+            "Lazy sort",
+            "Only my processes",
+            "Hide system",
         ]
+        .iter()
+        .map(|label| (*label).to_owned())
+        .collect()
+    }
+
+    /// Full settings panel (including its title strip) plus the seven hit
+    /// rectangles below the header. Section captions sit in the gaps.
+    fn settings_layout(&self) -> (Rect, Vec<(Rect, usize)>) {
+        let s = self.scale;
+        let w = 300.0 * s;
+        let row_h = 28.0 * s;
+        let section_h = 20.0 * s;
+        let header = panel::HEADER_H * s;
+        let pad = 8.0 * s;
+        let h = header + pad + 3.0 * section_h + 7.0 * row_h + pad;
+        let x = self.width - w - 12.0 * s;
+        let y = (self.height - FOOTER_H * s - h - 8.0 * s).max(TITLE_H * s + 4.0 * s);
+        let mut rects = Vec::with_capacity(7);
+        let mut cy = y + header + pad + section_h;
+        rects.push((Rect::new(x, cy, w, row_h), 0));
+        cy += row_h + section_h;
+        for i in 1..=3 {
+            rects.push((Rect::new(x, cy, w, row_h), i));
+            cy += row_h;
+        }
+        cy += section_h;
+        for i in 4..=6 {
+            rects.push((Rect::new(x, cy, w, row_h), i));
+            cy += row_h;
+        }
+        (Rect::new(x, y, w, h), rects)
     }
 
     fn settings_rects(&self) -> Vec<(Rect, usize)> {
-        let w = 250.0 * self.scale;
-        let item_h = 26.0 * self.scale;
-        let x = self.width - w - 12.0 * self.scale;
-        let y = self.height - FOOTER_H * self.scale - 7.0 * item_h - 8.0 * self.scale;
-        (0..7)
-            .map(|i| (Rect::new(x, y + i as f32 * item_h, w, item_h), i))
-            .collect()
+        self.settings_layout().1
+    }
+
+    fn settings_panel_rect(&self) -> Rect {
+        self.settings_layout().0
     }
 
     fn run_settings_action(&mut self, index: usize) {
@@ -1333,11 +1470,28 @@ impl App {
     }
 
     fn run_footer_action(&mut self, index: usize) {
+        if index == 2 {
+            self.cycle_theme();
+            return;
+        }
+        let was_open = match index {
+            0 => self.show_help,
+            1 => self.show_about,
+            3 => self.show_settings,
+            _ => false,
+        };
+        self.show_help = false;
+        self.show_about = false;
+        self.show_settings = false;
+        self.show_why = false;
+        self.show_slow = false;
+        self.show_detail = false;
+        self.menu = None;
+        self.hover_menu = None;
         match index {
-            0 => self.show_help = !self.show_help,
-            1 => self.show_about = !self.show_about,
-            2 => self.cycle_theme(),
-            3 => self.show_settings = !self.show_settings,
+            0 => self.show_help = !was_open,
+            1 => self.show_about = !was_open,
+            3 => self.show_settings = !was_open,
             _ => {}
         }
     }
@@ -1516,6 +1670,261 @@ impl App {
         );
     }
 
+    fn painter<'a>(&'a self, canvas: &'a mut Canvas) -> Painter<'a> {
+        Painter {
+            canvas,
+            fonts: &self.fonts,
+            theme: &self.theme,
+            scale: self.scale,
+        }
+    }
+
+    fn active_overlay(&self) -> Option<Overlay> {
+        if self.menu.is_some() {
+            Some(Overlay::Menu)
+        } else if self.show_settings {
+            Some(Overlay::Settings)
+        } else if self.goto.is_some() {
+            Some(Overlay::Goto)
+        } else if self.palette_open {
+            Some(Overlay::Palette)
+        } else if self.show_about {
+            Some(Overlay::About)
+        } else if self.pending.is_some() {
+            Some(Overlay::Confirm)
+        } else if self.show_slow {
+            Some(Overlay::Slow)
+        } else if self.show_why {
+            Some(Overlay::Why)
+        } else if self.show_help {
+            Some(Overlay::Help)
+        } else if self.show_detail {
+            Some(Overlay::Detail)
+        } else {
+            None
+        }
+    }
+
+    fn overlay_rect(&self) -> Option<(Rect, Overlay)> {
+        let overlay = self.active_overlay()?;
+        let rect = match overlay {
+            Overlay::Menu => self.menu_panel_rect()?,
+            Overlay::Settings => self.settings_panel_rect(),
+            Overlay::Goto => self.goto_rect(),
+            Overlay::Palette => self.palette_rect(),
+            Overlay::About => self.about_rect(),
+            Overlay::Confirm => self.confirm_rect(),
+            Overlay::Why | Overlay::Slow | Overlay::Help | Overlay::Detail => {
+                self.text_panel_rect()
+            }
+        };
+        Some((rect, overlay))
+    }
+
+    fn text_panel_rect(&self) -> Rect {
+        let s = self.scale;
+        let w = (640.0 * s).min(self.width - 24.0 * s).max(240.0 * s);
+        let h = (390.0 * s).min(self.height - 60.0 * s).max(200.0 * s);
+        Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
+    }
+
+    fn overlay_close_rect(&self) -> Option<Rect> {
+        let (rect, _) = self.overlay_rect()?;
+        let size = 22.0 * self.scale;
+        Some(Rect::new(
+            rect.right() - size - 6.0 * self.scale,
+            rect.y + 6.0 * self.scale,
+            size,
+            size,
+        ))
+    }
+
+    fn confirm_rects(&self) -> Vec<(Rect, usize)> {
+        let Some((r, Overlay::Confirm)) = self.overlay_rect() else {
+            return Vec::new();
+        };
+        let w = 110.0 * self.scale;
+        let h = 28.0 * self.scale;
+        let y = r.bottom() - h - 12.0 * self.scale;
+        vec![
+            (Rect::new(r.x + 16.0 * self.scale, y, w, h), 0),
+            (
+                Rect::new(r.x + 16.0 * self.scale + w + 8.0 * self.scale, y, w, h),
+                1,
+            ),
+        ]
+    }
+
+    fn text_panel_content(&self) -> (&'static str, Vec<String>) {
+        if self.show_slow {
+            (
+                "Why is the system slow?",
+                crate::explain::why_slow(&self.snapshot)
+                    .iter()
+                    .map(|line| format!("[{}] {}", line.confidence, truncate(&line.text, 72)))
+                    .collect(),
+            )
+        } else if self.show_why {
+            (
+                "Why is this running?",
+                self.selected()
+                    .map(|p| {
+                        crate::explain::why_running(&self.snapshot, p.id)
+                            .iter()
+                            .map(|line| {
+                                format!("[{}] {}", line.confidence, truncate(&line.text, 72))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| vec!["Select a process first.".to_owned()]),
+            )
+        } else {
+            (
+                "Process details",
+                self.selected()
+                    .map(|p| {
+                        let path = p.path.to_string();
+                        let cmdline = p.cmdline.to_string();
+                        let mut lines = vec![
+                            format!("PID {}  {}", p.id.pid, p.display_name()),
+                            format!("state: {}", p.state.as_str()),
+                            format!("path: {}", truncate(&path, 60)),
+                            format!("cmd: {}", truncate(&cmdline, 60)),
+                            format!("cpu: {}  total {}", p.cpu_pct, p.cpu_time),
+                            format!("mem: {}", format_bytes(p.mem)),
+                            format!("age: {}", p.age_secs),
+                        ];
+                        if let Some(note) = crate::explain::glossary_note(p, &self.glossary) {
+                            lines.push(format!("note: {}", truncate(&note, 60)));
+                        }
+                        lines
+                    })
+                    .unwrap_or_else(|| vec!["Select a process first.".to_owned()]),
+            )
+        }
+    }
+
+    fn paint_text_panel(&self, canvas: &mut Canvas) {
+        if self.show_help {
+            self.paint_help_panel(canvas);
+            return;
+        }
+        let s = self.scale;
+        let (title, lines) = self.text_panel_content();
+        let r = self.text_panel_rect();
+        let mut p = self.painter(&mut *canvas);
+        let mut y = p.panel(r, title) + 10.0 * s;
+        for line in lines.iter().take(16) {
+            p.text(line.as_str(), r.x + 16.0 * s, y, 12.0, false, self.theme.fg);
+            y += 20.0 * s;
+        }
+    }
+
+    fn paint_help_panel(&self, canvas: &mut Canvas) {
+        let s = self.scale;
+        let r = self.text_panel_rect();
+        let mut p = self.painter(&mut *canvas);
+        let y = p.panel(r, "Keyboard shortcuts") + 6.0 * s;
+        let col_w = (r.w - 44.0 * s) / 2.0;
+        let left = r.x + 14.0 * s;
+        let right = left + col_w + 16.0 * s;
+        let draw_column = |p: &mut Painter<'_>, x: f32, y0: f32, sections: &[usize]| -> f32 {
+            let mut y = y0;
+            for index in sections {
+                let (caption, rows) = HELP_SECTIONS[*index];
+                y = p.section(x, x + col_w, y, caption);
+                for (key, desc) in rows.iter().copied() {
+                    let kw = p.measure(key, 10.0, true) + 14.0 * s;
+                    p.key_badge(key, x + (104.0 * s - kw).max(0.0), y);
+                    p.text(desc, x + 112.0 * s, y + 13.0 * s, 11.0, false, p.theme.fg);
+                    y += 22.0 * s;
+                }
+                y += 8.0 * s;
+            }
+            y
+        };
+        draw_column(&mut p, left, y, &[0, 1]);
+        draw_column(&mut p, right, y, &[2]);
+    }
+
+    fn close_overlay(&mut self) {
+        match self.active_overlay() {
+            Some(Overlay::Menu) => {
+                self.menu = None;
+                self.hover_menu = None;
+            }
+            Some(Overlay::Settings) => self.show_settings = false,
+            Some(Overlay::Goto) => self.goto = None,
+            Some(Overlay::Palette) => self.palette_open = false,
+            Some(Overlay::About) => self.show_about = false,
+            Some(Overlay::Confirm) => self.pending = None,
+            Some(Overlay::Why) => self.show_why = false,
+            Some(Overlay::Slow) => self.show_slow = false,
+            Some(Overlay::Help) => self.show_help = false,
+            Some(Overlay::Detail) => self.show_detail = false,
+            None => {}
+        }
+        self.hover_close = false;
+    }
+
+    fn set_notice(&mut self, text: &str) {
+        self.notice = Some((truncate(text, 90), 180));
+    }
+
+    /// The shield button. Windows cannot elevate a running process in place,
+    /// so a successful `elevate` starts a second, elevated instance and this
+    /// one quits; a decline (or an unsupported OS) leaves us running and says
+    /// why. Nothing here silently spawns `sudo` or keeps an always-on service.
+    fn request_elevation(&mut self, host: &mut dyn Host) {
+        if host.is_elevated() {
+            self.set_notice("Already running with administrator rights.");
+            return;
+        }
+        match host.elevate() {
+            Ok(()) => host.quit(),
+            Err(reason) => self.set_notice(&reason),
+        }
+    }
+
+    fn paint_close_button(&self, canvas: &mut Canvas) {
+        let Some(r) = self.overlay_close_rect() else {
+            return;
+        };
+        canvas.fill_rounded_rect(
+            r,
+            4.0 * self.scale,
+            if self.hover_close {
+                self.theme.accent
+            } else {
+                self.theme.rule
+            },
+        );
+        let s = self.scale;
+        let cross = 8.0 * s;
+        let t = (1.5 * s).max(1.0);
+        let (x0, y0) = (
+            (r.x + (r.w - cross) / 2.0).round(),
+            (r.y + (r.h - cross) / 2.0).round(),
+        );
+        let color = if self.hover_close {
+            self.theme.bg
+        } else {
+            self.theme.fg
+        };
+        for (ax, ay, bx, by) in [
+            (x0, y0, x0 + cross, y0 + cross),
+            (x0, y0 + cross, x0 + cross, y0),
+        ] {
+            let steps = (cross / t).ceil().max(1.0) as i32;
+            for k in 0..=steps {
+                let f = k as f32 / steps as f32;
+                let px = (ax + (bx - ax) * f).round();
+                let py = (ay + (by - ay) * f).round();
+                canvas.fill_rect(Rect::new(px, py, t, t), color);
+            }
+        }
+    }
+
     fn paint_status(&self, canvas: &mut Canvas) {
         let footer_y = self.height - FOOTER_H * self.scale;
         canvas.fill_rect(
@@ -1592,19 +2001,37 @@ impl App {
         );
         for ((r, index), label) in self.footer_rects().iter().zip(FOOTER_LABELS.iter()) {
             let hovered = self.footer_hover == Some(*index);
-            canvas.fill_rounded_rect(*r, 4.0 * self.scale, self.theme.sel);
-            if hovered {
-                canvas.fill_rounded_rect(
-                    *r,
-                    4.0 * self.scale,
-                    Color::rgba(
-                        self.theme.accent.r,
-                        self.theme.accent.g,
-                        self.theme.accent.b,
-                        46,
-                    ),
+            let active = match index {
+                0 => self.show_help,
+                1 => self.show_about,
+                3 => self.show_settings,
+                _ => false,
+            };
+            let accent = self.theme.accent;
+            canvas.fill_rounded_rect(
+                *r,
+                5.0 * self.scale,
+                if active {
+                    accent
+                } else if hovered {
+                    Color::rgba(accent.r, accent.g, accent.b, 60)
+                } else {
+                    self.theme.sel
+                },
+            );
+            if active {
+                canvas.fill_rect(
+                    Rect::new(r.x, r.bottom() - 2.0 * self.scale, r.w, 2.0 * self.scale),
+                    self.theme.bg,
                 );
             }
+            let label_text;
+            let label = if *index == 2 {
+                label_text = format!("◐ {:?}", self.settings.theme);
+                label_text.as_str()
+            } else {
+                *label
+            };
             canvas.draw_text(
                 &self.fonts,
                 label,
@@ -1612,8 +2039,10 @@ impl App {
                 r.y + 16.0 * self.scale,
                 TextSpec {
                     size: 11.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: if hovered {
+                    style: FontStyle::Bold,
+                    color: if active {
+                        self.theme.bg
+                    } else if hovered {
                         self.theme.fg
                     } else {
                         self.theme.muted
@@ -1624,332 +2053,349 @@ impl App {
     }
 
     fn paint_overlay(&self, canvas: &mut Canvas) {
+        self.paint_overlay_body(canvas);
+        if self.active_overlay().is_some() {
+            self.paint_close_button(canvas);
+        }
+        self.paint_notice(canvas);
+    }
+
+    fn paint_notice(&self, canvas: &mut Canvas) {
+        let Some((message, _)) = &self.notice else {
+            return;
+        };
+        let s = self.scale;
+        let mut p = self.painter(&mut *canvas);
+        let w = p.measure(message, 11.0, false) + 28.0 * s;
+        let h = 30.0 * s;
+        let r = Rect::new(
+            (self.width - w) / 2.0,
+            self.height - FOOTER_H * s - h - 12.0 * s,
+            w,
+            h,
+        );
+        p.canvas.fill_rounded_rect(r, 8.0 * s, p.theme.code_bg);
+        p.canvas.fill_rect(
+            Rect::new(r.x + 8.0 * s, r.y, r.w - 16.0 * s, 2.0 * s),
+            p.theme.accent,
+        );
+        p.text(
+            message,
+            r.x + 14.0 * s,
+            r.y + 20.0 * s,
+            11.0,
+            false,
+            p.theme.fg,
+        );
+    }
+
+    fn paint_overlay_body(&self, canvas: &mut Canvas) {
         if self.menu.is_some() {
+            let s = self.scale;
             let rects = self.menu_rects();
-            if let Some((r, _)) = rects.first() {
-                let h = rects.len() as f32 * MENU_ITEM_H * self.scale;
-                canvas.fill_rect(Rect::new(r.x, r.y, r.w, h), self.theme.code_bg);
-                canvas.fill_rect(
-                    Rect::new(r.x, r.y, r.w, 2.0 * self.scale),
-                    self.theme.accent,
-                );
-            }
+            let Some(panel_r) = self.menu_panel_rect() else {
+                return;
+            };
+            let title = self
+                .menu
+                .as_ref()
+                .and_then(|menu| {
+                    self.snapshot
+                        .processes
+                        .iter()
+                        .find(|p| p.id == menu.id)
+                        .map(|p| p.display_name())
+                })
+                .unwrap_or_else(|| "Process".to_owned());
+            let mut p = self.painter(&mut *canvas);
+            p.panel(panel_r, &truncate(&title, 26));
             for ((r, index), label) in rects.iter().zip(MENU_ITEMS.iter()) {
-                if self.hover_menu == Some(*index) {
-                    canvas.fill_rect(*r, self.theme.sel);
-                }
-                canvas.draw_text(
-                    &self.fonts,
+                p.row(*r, self.hover_menu == Some(*index), false);
+                p.text(
                     label,
-                    r.x + 12.0 * self.scale,
-                    r.y + 16.0 * self.scale,
-                    TextSpec {
-                        size: 12.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.fg,
-                    },
+                    r.x + 12.0 * s,
+                    r.y + 18.0 * s,
+                    12.0,
+                    false,
+                    self.theme.fg,
                 );
+                let key = (index + 1).to_string();
+                let kw = p.measure(&key, 10.0, true) + 14.0 * s;
+                p.key_badge(&key, r.right() - 12.0 * s - kw, r.y + 4.0 * s);
             }
             return;
         }
         if self.show_settings {
-            let rects = self.settings_rects();
+            let s = self.scale;
+            let (panel_r, rects) = self.settings_layout();
             let labels = self.settings_labels();
-            if let Some((r, _)) = rects.first() {
-                canvas.fill_rect(
-                    Rect::new(r.x, r.y, r.w, rects.len() as f32 * r.h),
-                    self.theme.code_bg,
-                );
-                canvas.fill_rect(
-                    Rect::new(r.x, r.y, r.w, 2.0 * self.scale),
-                    self.theme.accent,
+            let toggles = [
+                false,
+                self.settings.launch_at_login,
+                self.settings.auto_update,
+                self.settings.start_minimized,
+                self.sort_mode == crate::settings::SortMode::Lazy,
+                self.only_my_processes,
+                self.hide_system,
+            ];
+            let mut p = self.painter(&mut *canvas);
+            p.panel(panel_r, "Settings");
+            for (caption, first) in [
+                ("APPEARANCE", 0),
+                ("STARTUP & UPDATES", 1),
+                ("BEHAVIOUR", 4),
+            ] {
+                let r = rects[first].0;
+                p.section(
+                    r.x + 12.0 * s,
+                    panel_r.right() - 12.0 * s,
+                    r.y - 5.0 * s,
+                    caption,
                 );
             }
             for ((r, index), label) in rects.iter().zip(labels.iter()) {
-                if self.settings_hover == Some(*index) {
-                    canvas.fill_rect(*r, self.theme.sel);
-                }
-                canvas.draw_text(
-                    &self.fonts,
+                p.row(*r, self.settings_hover == Some(*index), false);
+                p.text(
                     label,
-                    r.x + 10.0 * self.scale,
-                    r.y + 17.0 * self.scale,
-                    TextSpec {
-                        size: 11.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.fg,
-                    },
+                    r.x + 12.0 * s,
+                    r.y + 18.0 * s,
+                    11.0,
+                    false,
+                    self.theme.fg,
                 );
+                if *index == 0 {
+                    let value = format!("{:?}", self.settings.theme);
+                    let pw = p.measure(&value, 10.0, true) + 14.0 * s;
+                    let tint = Color::rgba(
+                        self.theme.accent.r,
+                        self.theme.accent.g,
+                        self.theme.accent.b,
+                        70,
+                    );
+                    p.pill(
+                        &value,
+                        r.right() - 12.0 * s - pw,
+                        r.y + 5.0 * s,
+                        tint,
+                        self.theme.fg,
+                    );
+                } else {
+                    p.toggle(r.right() - 44.0 * s, r.y + 5.0 * s, toggles[*index]);
+                }
             }
+            return;
         }
         if let Some(text) = &self.goto {
-            let w = 320.0 * self.scale;
-            let h = 44.0 * self.scale;
-            let x = (self.width - w) / 2.0;
-            let y = 60.0 * self.scale;
-            canvas.fill_rect(Rect::new(x, y, w, h), self.theme.bg);
-            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
-            canvas.draw_text(
-                &self.fonts,
-                &format!("go to PID or port: {text}▌"),
-                x + 12.0 * self.scale,
-                y + 28.0 * self.scale,
-                TextSpec {
-                    size: 13.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.fg,
-                },
+            let s = self.scale;
+            let r = self.goto_rect();
+            let mut p = self.painter(&mut *canvas);
+            let y = p.panel(r, "Go to") + 8.0 * s;
+            p.canvas.fill_rounded_rect(
+                Rect::new(r.x + 12.0 * s, y, r.w - 24.0 * s, 28.0 * s),
+                5.0 * s,
+                p.theme.bg,
             );
+            p.text(
+                &format!("{text}▌"),
+                r.x + 22.0 * s,
+                y + 20.0 * s,
+                14.0,
+                false,
+                p.theme.fg,
+            );
+            p.text(
+                "PID or port number",
+                r.x + 14.0 * s,
+                y + 48.0 * s,
+                10.0,
+                false,
+                p.theme.muted,
+            );
+            let mut bx = r.right() - 118.0 * s;
+            let by = y + 34.0 * s;
+            bx += p.key_badge("Enter", bx, by) + 5.0 * s;
+            p.key_badge("Esc", bx, by);
             return;
         }
         if self.palette_open {
-            let w = 420.0 * self.scale;
+            let s = self.scale;
+            let r = self.palette_rect();
             let matches = self.palette_matches();
             let shown = matches.len().min(9);
-            let h = (60.0 + shown as f32 * 22.0) * self.scale;
-            let x = (self.width - w) / 2.0;
-            let y = (self.height - h) / 2.0;
-            canvas.fill_rect(Rect::new(x, y, w, h), self.theme.bg);
-            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
-            canvas.draw_text(
-                &self.fonts,
-                &format!("command: {}▌", self.palette_query),
-                x + 12.0 * self.scale,
-                y + 26.0 * self.scale,
-                TextSpec {
-                    size: 13.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.fg,
-                },
+            let mut p = self.painter(&mut *canvas);
+            let mut y = p.panel(r, "Command palette") + 8.0 * s;
+            p.canvas.fill_rounded_rect(
+                Rect::new(r.x + 12.0 * s, y, r.w - 24.0 * s, 26.0 * s),
+                5.0 * s,
+                p.theme.bg,
             );
-            for (row, index) in matches.iter().take(9).enumerate() {
-                let selected = row == self.palette_index;
-                if selected {
-                    canvas.fill_rect(
-                        Rect::new(
-                            x + 4.0 * self.scale,
-                            y + (40.0 + row as f32 * 22.0) * self.scale,
-                            w - 8.0 * self.scale,
-                            20.0 * self.scale,
-                        ),
-                        self.theme.sel,
-                    );
-                }
-                canvas.draw_text(
-                    &self.fonts,
+            p.text(
+                &format!("{}▌", self.palette_query),
+                r.x + 20.0 * s,
+                y + 19.0 * s,
+                13.0,
+                false,
+                p.theme.fg,
+            );
+            y += 34.0 * s;
+            for (row, index) in matches.iter().take(shown).enumerate() {
+                let rr = Rect::new(r.x + 8.0 * s, y, r.w - 16.0 * s, 22.0 * s);
+                p.row(rr, row == self.palette_index, false);
+                p.text(
                     PALETTE[*index].0,
-                    x + 12.0 * self.scale,
-                    y + (55.0 + row as f32 * 22.0) * self.scale,
-                    TextSpec {
-                        size: 12.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.fg,
-                    },
+                    r.x + 18.0 * s,
+                    y + 16.0 * s,
+                    12.0,
+                    row == self.palette_index,
+                    p.theme.fg,
                 );
+                y += 24.0 * s;
             }
+            let mut bx = r.x + 12.0 * s;
+            let by = r.bottom() - 26.0 * s;
+            bx += p.key_badge("↑↓", bx, by) + 5.0 * s;
+            bx += p.key_badge("Enter", bx, by) + 5.0 * s;
+            p.key_badge("Esc", bx, by);
             return;
         }
         if self.show_about {
-            let w = 460.0 * self.scale;
-            let h = 190.0 * self.scale;
-            let x = (self.width - w) / 2.0;
-            let y = (self.height - h) / 2.0;
-            canvas.fill_rect(Rect::new(x, y, w, h), self.theme.bg);
-            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
-            let lines = [
-                format!("manager {}", env!("CARGO_PKG_VERSION")),
-                format!("source: {}", self.source_name),
-                format!("last sampler read: {} µs", self.snapshot.own_tick_us),
-                format!("capabilities: {}", self.capabilities.len()),
+            let s = self.scale;
+            let r = self.about_rect();
+            let mut p = self.painter(&mut *canvas);
+            let mut y = p.panel(r, "About manager") + 10.0 * s;
+            let name_w = p.measure("manager", 26.0, true);
+            p.text(
+                "manager",
+                r.x + 18.0 * s,
+                y + 30.0 * s,
+                26.0,
+                true,
+                p.theme.fg,
+            );
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let tint = Color::rgba(
+                self.theme.accent.r,
+                self.theme.accent.g,
+                self.theme.accent.b,
+                70,
+            );
+            p.pill(
+                &version,
+                r.x + 28.0 * s + name_w,
+                y + 16.0 * s,
+                tint,
+                self.theme.fg,
+            );
+            y += 52.0 * s;
+            let info = [
+                format!("source         {}", self.source_name),
+                format!("sampler read   {} µs", self.snapshot.own_tick_us),
+                format!("capabilities   {}", self.capabilities.len()),
                 "every number is defined in docs/METRICS.md".to_owned(),
                 "no dependencies · no telemetry · MIT".to_owned(),
-                "F2 to close".to_owned(),
             ];
-            for (i, line) in lines.iter().enumerate() {
-                canvas.draw_text(
-                    &self.fonts,
-                    line,
-                    x + 16.0 * self.scale,
-                    y + (28.0 + i as f32 * 22.0) * self.scale,
-                    TextSpec {
-                        size: 12.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.fg,
-                    },
-                );
+            for line in &info {
+                p.text(line, r.x + 18.0 * s, y, 12.0, false, self.theme.fg);
+                y += 22.0 * s;
             }
+            let mut bx = r.x + 18.0 * s;
+            let by = r.bottom() - 30.0 * s;
+            bx += p.key_badge("F2", bx, by) + 5.0 * s;
+            bx += p.key_badge("Esc", bx, by) + 5.0 * s;
+            p.text(
+                "or × to close",
+                bx,
+                by + 13.0 * s,
+                10.0,
+                false,
+                self.theme.muted,
+            );
             return;
         }
         if let Some(pending) = &self.pending {
-            let w = 460.0 * self.scale;
-            let h = 180.0 * self.scale;
-            let x = (self.width - w) / 2.0;
-            let y = (self.height - h) / 2.0;
-            let r = Rect::new(x, y, w, h);
-            canvas.fill_rect(r, self.theme.bg);
-            canvas.fill_rect(Rect::new(x, y, w, 2.0 * self.scale), self.theme.accent);
-            let mode = if pending.force {
+            let s = self.scale;
+            let r = self.confirm_rect();
+            let mut p = self.painter(&mut *canvas);
+            let title = if pending.force {
                 "Force kill"
             } else {
                 "End task"
             };
-            canvas.draw_text(
-                &self.fonts,
-                &format!("{mode} pid {}?", pending.id.pid),
-                x + 16.0 * self.scale,
-                y + 40.0 * self.scale,
-                TextSpec {
-                    size: 16.0 * self.scale,
-                    style: FontStyle::Bold,
-                    color: self.theme.fg,
-                },
+            let mut y = p.panel(r, title) + 10.0 * s;
+            let warning = Color::rgba(
+                self.theme.error.r,
+                self.theme.error.g,
+                self.theme.error.b,
+                60,
             );
+            p.pill("IRREVERSIBLE", r.x + 16.0 * s, y, warning, self.theme.error);
+            y += 30.0 * s;
+            p.text(
+                &format!("pid {}", pending.id.pid),
+                r.x + 16.0 * s,
+                y,
+                18.0,
+                true,
+                self.theme.fg,
+            );
+            y += 24.0 * s;
             let affected = act::tree_ids(&self.snapshot, pending.id).len();
-            let preview = format!(
-                "affects {affected} process{}",
-                if affected == 1 { "" } else { "es" }
+            p.text(
+                &format!("affects {affected} processes"),
+                r.x + 16.0 * s,
+                y,
+                12.0,
+                false,
+                self.theme.fg,
             );
-            canvas.draw_text(
-                &self.fonts,
-                &preview,
-                x + 16.0 * self.scale,
-                y + 66.0 * self.scale,
-                TextSpec {
-                    size: 12.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.fg,
-                },
-            );
-            let mut line_y = y + 90.0 * self.scale;
+            y += 20.0 * s;
             for diagnosis in crate::explain::kill_diagnosis(&self.snapshot, pending.id)
                 .iter()
-                .take(3)
+                .take(2)
             {
-                canvas.draw_text(
-                    &self.fonts,
-                    &truncate(&diagnosis.text, 64),
-                    x + 16.0 * self.scale,
-                    line_y,
-                    TextSpec {
-                        size: 11.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.muted,
-                    },
-                );
-                line_y += 16.0 * self.scale;
-            }
-            canvas.draw_text(
-                &self.fonts,
-                "Enter/Y confirm · N/Esc cancel",
-                x + 16.0 * self.scale,
-                y + h - 20.0 * self.scale,
-                TextSpec {
-                    size: 12.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.muted,
-                },
-            );
-        } else if self.show_slow {
-            let x = 24.0 * self.scale;
-            let mut y = ROW_Y * self.scale;
-            for line in crate::explain::why_slow(&self.snapshot) {
-                canvas.draw_text(
-                    &self.fonts,
-                    &format!("[{}] {}", line.confidence, truncate(&line.text, 100)),
-                    x,
+                p.text(
+                    &truncate(&diagnosis.text, 62),
+                    r.x + 16.0 * s,
                     y,
-                    TextSpec {
-                        size: 12.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.fg,
+                    11.0,
+                    false,
+                    self.theme.muted,
+                );
+                y += 16.0 * s;
+            }
+            for ((br, index), label) in self
+                .confirm_rects()
+                .iter()
+                .zip(["Confirm", "Cancel"].iter())
+            {
+                let hovered = self.hover_confirm == Some(*index);
+                p.canvas.fill_rounded_rect(
+                    *br,
+                    6.0 * s,
+                    if *index == 0 {
+                        self.theme.accent
+                    } else if hovered {
+                        self.theme.sel
+                    } else {
+                        self.theme.rule
                     },
                 );
-                y += 18.0 * self.scale;
-            }
-        } else if self.show_why {
-            let x = 24.0 * self.scale;
-            let mut y = ROW_Y * self.scale;
-            if let Some(p) = self.selected() {
-                for line in crate::explain::why_running(&self.snapshot, p.id) {
-                    canvas.draw_text(
-                        &self.fonts,
-                        &format!("[{}] {}", line.confidence, truncate(&line.text, 96)),
-                        x,
-                        y,
-                        TextSpec {
-                            size: 12.0 * self.scale,
-                            style: FontStyle::Regular,
-                            color: self.theme.fg,
-                        },
-                    );
-                    y += 18.0 * self.scale;
-                }
-            }
-        } else if self.show_help {
-            let x = 24.0 * self.scale;
-            let mut y = ROW_Y * self.scale;
-            for line in [
-                "/ search",
-                "↑/↓ move",
-                "Space pause",
-                "Enter details",
-                "w why is this running?",
-                "s suspend / resume",
-                "p lower / restore priority",
-                "Delete end task",
-                "Shift+Delete force kill",
-                "]/[ sort columns",
-                "r reverse sort",
-                "Ctrl+T theme",
-                "Ctrl+1/2 tab",
-                "F5 refresh",
-                "F1 close help",
-                "Ctrl+Q quit",
-            ] {
-                canvas.draw_text(
-                    &self.fonts,
-                    line,
-                    x,
-                    y,
-                    TextSpec {
-                        size: 12.0 * self.scale,
-                        style: FontStyle::Regular,
-                        color: self.theme.fg,
+                let lw = p.measure(label, 12.0, true);
+                p.text(
+                    label,
+                    br.x + (br.w - lw) / 2.0,
+                    br.y + 19.0 * s,
+                    12.0,
+                    true,
+                    if *index == 0 {
+                        self.theme.bg
+                    } else {
+                        self.theme.fg
                     },
                 );
-                y += 18.0 * self.scale;
             }
-        } else if self.show_detail {
-            if let Some(p) = self.selected() {
-                let x = self.width - 320.0 * self.scale;
-                let mut y = ROW_Y * self.scale;
-                let mut lines = vec![
-                    format!("PID {}  {}", p.id.pid, p.display_name()),
-                    format!("state: {}", p.state.as_str()),
-                    format!("path: {}", p.path),
-                    format!("cmd: {}", p.cmdline),
-                    format!("cpu: {}  total {}", p.cpu_pct, p.cpu_time),
-                    format!("mem: {}", format_bytes(p.mem)),
-                    format!("age: {}", p.age_secs),
-                ];
-                if let Some(note) = crate::explain::glossary_note(p, &self.glossary) {
-                    lines.push(format!("note: {}", truncate(&note, 60)));
-                }
-                for line in lines {
-                    canvas.draw_text(
-                        &self.fonts,
-                        &truncate(&line, 44),
-                        x,
-                        y,
-                        TextSpec {
-                            size: 11.0 * self.scale,
-                            style: FontStyle::Regular,
-                            color: self.theme.fg,
-                        },
-                    );
-                    y += 17.0 * self.scale;
-                }
-            }
+        } else if self.show_slow || self.show_why || self.show_help || self.show_detail {
+            self.paint_text_panel(canvas);
         }
     }
 }
@@ -2004,7 +2450,26 @@ impl Handler for App {
                 }
             }
             Event::MouseDown { x, y, button } => {
-                if self.show_settings {
+                let point = crate::gfx::geom::Point { x, y };
+                let in_chrome =
+                    y <= titlebar::HEIGHT * self.scale || y >= self.height - FOOTER_H * self.scale;
+                let overlay = self.overlay_rect();
+                let inside = overlay.is_some_and(|(r, _)| r.contains(point));
+                let close_clicked = self.overlay_close_rect().is_some_and(|r| r.contains(point));
+                let confirm_clicked = self
+                    .confirm_rects()
+                    .into_iter()
+                    .find(|(r, _)| r.contains(point))
+                    .map(|(_, index)| index);
+                if close_clicked {
+                    self.close_overlay();
+                } else if let Some(index) = confirm_clicked {
+                    self.apply_confirmation(index == 0);
+                } else if overlay.is_some() && !in_chrome && !inside {
+                    // Clicking outside an open popup dismisses it instead of
+                    // reaching the process rows underneath.
+                    self.close_overlay();
+                } else if !in_chrome && self.show_settings {
                     self.selection = None;
                     self.hover_menu = None;
                     if let Some((_, index)) = self
@@ -2013,10 +2478,10 @@ impl Handler for App {
                         .find(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
                     {
                         self.run_settings_action(index);
-                    } else {
+                    } else if !self.settings_panel_rect().contains(point) {
                         self.show_settings = false;
                     }
-                } else if self.menu.is_some() {
+                } else if !in_chrome && self.menu.is_some() {
                     if button == MouseButton::Left {
                         if let Some((_, index)) = self
                             .menu_rects()
@@ -2024,27 +2489,33 @@ impl Handler for App {
                             .find(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
                         {
                             self.run_menu_action(index, host);
-                        } else {
+                        } else if !self.menu_panel_rect().is_some_and(|r| r.contains(point)) {
                             self.menu = None;
                             self.hover_menu = None;
                         }
                     }
+                } else if !in_chrome && overlay.is_some() && inside {
+                    // A popup with no mouse controls absorbs clicks on its body.
                 } else if y <= titlebar::HEIGHT * self.scale {
                     // Any click on the title bar drops the row highlight and the menu.
                     self.selection = None;
                     self.menu = None;
                     let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
-                    match titlebar::hit_test(&lay, x, y) {
+                    let hit = titlebar::hit_test(&lay, x, y);
+                    let _ = (x, y, hit);
+                    match hit {
                         TitleHit::Tab(i) => self.set_tab(Tab::from_index(i)),
                         TitleHit::Search => self.search_focus = true,
                         TitleHit::Drag => {}
                         TitleHit::Minimize => host.minimize(),
                         TitleHit::Maximize => host.toggle_maximize(),
                         TitleHit::Close => host.quit(),
+                        TitleHit::Shield => self.request_elevation(host),
                         _ => {}
                     }
                 } else if y >= self.height - FOOTER_H * self.scale {
+                    let _ = (x, y);
                     self.selection = None;
                     self.menu = None;
                     self.hover_menu = None;
@@ -2152,6 +2623,13 @@ impl Handler for App {
                 } else {
                     None
                 };
+                self.hover_close = self
+                    .overlay_close_rect()
+                    .is_some_and(|r| r.contains(crate::gfx::geom::Point { x, y }));
+                self.hover_confirm = self
+                    .confirm_rects()
+                    .iter()
+                    .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }));
                 self.footer_hover = if y >= self.height - FOOTER_H * self.scale {
                     self.footer_rects()
                         .iter()
@@ -2321,160 +2799,369 @@ impl Handler for App {
 
 impl App {
     fn paint_performance(&self, canvas: &mut Canvas) {
-        let x = 24.0 * self.scale;
-        let mut y = ROW_Y * self.scale;
-        let s = &self.snapshot.system;
-        let lines = [
-            format!(
-                "CPU total: {} ({:?} convention)",
-                s.cpu_total, self.cpu_convention
+        let s = self.scale;
+        let sys = &self.snapshot.system;
+        let x = 16.0 * s;
+        let w = (self.width - 2.0 * x).max(200.0 * s);
+        let top = TITLE_H * s + 12.0 * s;
+        let bottom = self.height - FOOTER_H * s - 10.0 * s;
+        let avail = (bottom - top).max(140.0 * s);
+        let gap = 10.0 * s;
+        let card_h = (avail * 0.22).clamp(60.0 * s, 110.0 * s);
+        let graph_h = (avail * 0.42).clamp(80.0 * s, 250.0 * s);
+        let core_h = (avail * 0.22).clamp(50.0 * s, 130.0 * s);
+
+        let cpu = self
+            .smooth_system_cpu
+            .unwrap_or_else(|| sys.cpu_total.value().unwrap_or(0.0));
+        let mem_used = sys.mem_used.value().unwrap_or(0);
+        let mem_total = sys.mem_total.value().unwrap_or(1).max(1);
+        let disk_read = sys.disk_read_bps.value().unwrap_or(0.0);
+        let net_rx = sys.net_rx_bps.value().unwrap_or(0.0);
+
+        let cpu_hist: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|point| point.cpu.value())
+            .collect();
+        let mem_hist: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|point| point.mem_used.value().map(|v| v as f32))
+            .collect();
+        let disk_hist: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|point| point.disk_read.value().map(|v| v as f32))
+            .collect();
+        let net_hist: Vec<f32> = self
+            .snapshot
+            .history
+            .iter()
+            .filter_map(|point| point.net_rx.value().map(|v| v as f32))
+            .collect();
+        let disk_peak = disk_hist
+            .iter()
+            .copied()
+            .fold((disk_read as f32).max(1.0), f32::max);
+        let net_peak = net_hist
+            .iter()
+            .copied()
+            .fold((net_rx as f32).max(1.0), f32::max);
+
+        let disk_ok = sys.disk_read_bps.value().is_some() || sys.disk_write_bps.value().is_some();
+        let net_ok = sys.net_rx_bps.value().is_some() || sys.net_tx_bps.value().is_some();
+        let disk_value = if disk_ok {
+            format_bps(sys.disk_read_bps)
+        } else {
+            "no data".to_owned()
+        };
+        let net_value = if net_ok {
+            format_bps(sys.net_rx_bps)
+        } else {
+            "no data".to_owned()
+        };
+        let disk_sub = if disk_ok {
+            format!("read/s · {} write/s", format_bps(sys.disk_write_bps))
+        } else {
+            "read / write rate not reported".to_owned()
+        };
+        let net_sub = if net_ok {
+            format!("rx/s · {} tx/s", format_bps(sys.net_tx_bps))
+        } else {
+            "receive / send rate not reported".to_owned()
+        };
+
+        let mut p = self.painter(&mut *canvas);
+        let cw = (w - 3.0 * gap) / 4.0;
+        let cards = [
+            (
+                "CPU",
+                format_cpu(Metric::Value(cpu)),
+                format!(
+                    "{:?} convention · {} cores",
+                    self.cpu_convention,
+                    sys.cores.len()
+                ),
+                cpu / 100.0,
+                self.theme.accent,
             ),
-            format!(
-                "user {} / kernel {} / idle {} / IRQ {}",
-                s.cpu_user, s.cpu_kernel, s.cpu_idle, s.cpu_irq
+            (
+                "MEMORY",
+                format_bytes(sys.mem_used),
+                format!(
+                    "of {} · {}",
+                    format_bytes(sys.mem_total),
+                    sys.memory_health.as_str()
+                ),
+                mem_used as f32 / mem_total as f32,
+                self.theme.json_string,
             ),
-            format!("cores: {}", s.cores.len()),
-            format!(
-                "memory used {} available {} cached {}",
-                format_bytes(s.mem_used),
-                format_bytes(s.mem_available),
-                format_bytes(s.mem_cached)
+            (
+                "DISK",
+                disk_value,
+                disk_sub,
+                disk_read as f32 / disk_peak,
+                self.theme.json_number,
             ),
-            format!(
-                "health: {} ({})",
-                s.memory_health.as_str(),
-                s.memory_health_source
-            ),
-            format!(
-                "disk: {} read/s {} write/s",
-                format_bps(s.disk_read_bps),
-                format_bps(s.disk_write_bps)
-            ),
-            format!(
-                "network: {} rx/s {} tx/s",
-                format_bps(s.net_rx_bps),
-                format_bps(s.net_tx_bps)
-            ),
-            format!("processes {} threads {}", s.process_count, s.thread_count),
-            format!(
-                "capabilities: {}",
-                self.capabilities
-                    .iter()
-                    .map(|c| format!("{c:?}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            (
+                "NETWORK",
+                net_value,
+                net_sub,
+                net_rx as f32 / net_peak,
+                self.theme.json_literal,
             ),
         ];
-        for line in lines {
-            canvas.draw_text(
-                &self.fonts,
-                &truncate(&line, 110),
-                x,
-                y,
-                TextSpec {
-                    size: 13.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.fg,
-                },
-            );
-            y += 24.0 * self.scale;
-        }
-        for line in crate::explain::ledger_lines(&self.snapshot.ledger) {
-            canvas.draw_text(
-                &self.fonts,
-                &line,
-                x,
-                y,
-                TextSpec {
-                    size: 13.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.muted,
-                },
-            );
-            y += 24.0 * self.scale;
-        }
-        y += 8.0 * self.scale;
-        let cpu: Vec<f32> = self
-            .snapshot
-            .history
-            .iter()
-            .filter_map(|p| p.cpu.value())
-            .collect();
-        let mem: Vec<f32> = self
-            .snapshot
-            .history
-            .iter()
-            .filter_map(|p| p.mem_used.value().map(|v| v as f64))
-            .map(|v| v as f32)
-            .collect();
-        let disk: Vec<f32> = self
-            .snapshot
-            .history
-            .iter()
-            .filter_map(|p| p.disk_read.value().map(|v| v as f32))
-            .collect();
-        let net: Vec<f32> = self
-            .snapshot
-            .history
-            .iter()
-            .filter_map(|p| p.net_rx.value().map(|v| v as f32))
-            .collect();
-        let graph_w = (self.width - x - 32.0 * self.scale).max(80.0);
-        for (label, values) in [
-            ("CPU", &cpu),
-            ("MEMORY", &mem),
-            ("DISK", &disk),
-            ("NETWORK", &net),
-        ] {
-            canvas.draw_text(
-                &self.fonts,
+        for (i, (label, value, sub, fraction, color)) in cards.iter().enumerate() {
+            p.metric_card(
+                Rect::new(x + i as f32 * (cw + gap), top, cw, card_h),
                 label,
-                x,
-                y,
-                TextSpec {
-                    size: 11.0 * self.scale,
-                    style: FontStyle::Bold,
-                    color: self.theme.muted,
-                },
+                value,
+                sub,
+                *fraction,
+                *color,
             );
-            y += 14.0 * self.scale;
-            self.sparkline(canvas, values, x, y, graph_w, 26.0 * self.scale);
-            y += 40.0 * self.scale;
+        }
+
+        let gy = top + card_h + gap;
+        let gw = (w - gap) / 2.0;
+        let mem_top = format_bytes(sys.mem_total);
+        p.graph(
+            Rect::new(x, gy, gw, graph_h),
+            "CPU · RECENT SAMPLES",
+            &format_cpu(Metric::Value(cpu)),
+            &panel::Series {
+                values: &cpu_hist,
+                ceiling: 100.0,
+                color: self.theme.accent,
+                top_label: "100%",
+            },
+        );
+        p.graph(
+            Rect::new(x + gw + gap, gy, gw, graph_h),
+            "MEMORY USED",
+            &format_bytes(sys.mem_used),
+            &panel::Series {
+                values: &mem_hist,
+                ceiling: mem_total as f32,
+                color: self.theme.json_string,
+                top_label: &mem_top,
+            },
+        );
+
+        let cy = gy + graph_h + gap;
+        let cr = Rect::new(x, cy, w, core_h);
+        p.canvas.fill_rounded_rect(cr, 8.0 * s, self.theme.code_bg);
+        p.text(
+            &format!("CPU CORES · {}", sys.cores.len()),
+            x + 12.0 * s,
+            cy + 20.0 * s,
+            11.0,
+            true,
+            self.theme.muted,
+        );
+        let cols = 8usize;
+        let rows = sys.cores.len().div_ceil(cols).clamp(1, 4);
+        let cell_w = (w - 24.0 * s) / cols as f32;
+        let row_h = ((core_h - 34.0 * s) / rows as f32).min(22.0 * s);
+        for (i, core) in sys.cores.iter().take(cols * rows).enumerate() {
+            let cell = Rect::new(
+                x + 12.0 * s + (i % cols) as f32 * cell_w,
+                cy + 30.0 * s + (i / cols) as f32 * row_h,
+                cell_w - 4.0 * s,
+                row_h,
+            );
+            p.core_bar(cell, i, core.usage.value(), self.theme.accent);
+        }
+
+        let mut iy = cy + core_h + gap;
+        let info = format!(
+            "uptime {} · processes {} · threads {} · memory {} · {} capabilities · sampler {} µs/tick",
+            sys.uptime_secs,
+            sys.process_count,
+            sys.thread_count,
+            sys.memory_health.as_str(),
+            self.capabilities.len(),
+            self.snapshot.own_tick_us,
+        );
+        p.text(
+            &truncate(&info, 150),
+            x,
+            iy + 12.0 * s,
+            10.0,
+            false,
+            self.theme.muted,
+        );
+        iy += 26.0 * s;
+        for line in crate::explain::ledger_lines(&self.snapshot.ledger) {
+            if iy + 12.0 * s > bottom {
+                break;
+            }
+            p.text(&line, x, iy, 10.0, false, self.theme.muted);
+            iy += 14.0 * s;
         }
     }
 
     fn paint_connections(&self, canvas: &mut Canvas) {
-        let x = 24.0 * self.scale;
-        let mut y = ROW_Y * self.scale;
-        let spec = TextSpec {
-            size: 12.0 * self.scale,
-            style: FontStyle::Regular,
-            color: self.theme.fg,
-        };
-        if self.snapshot.connections.is_empty() {
-            canvas.draw_text(
-                &self.fonts,
+        let s = self.scale;
+        let x = 24.0 * s;
+        let w = (self.width - 2.0 * x).max(200.0 * s);
+        let top = TITLE_H * s + 12.0 * s;
+        let bottom = self.height - FOOTER_H * s - 8.0 * s;
+        let connections = &self.snapshot.connections;
+        let mut p = self.painter(&mut *canvas);
+        if connections.is_empty() {
+            p.section(x, x + w, top + 10.0 * s, "CONNECTIONS");
+            p.text(
                 "No connection data from this OS or permission level.",
                 x,
-                y,
-                TextSpec {
-                    color: self.theme.muted,
-                    ..spec
-                },
+                top + 40.0 * s,
+                12.0,
+                false,
+                self.theme.muted,
             );
             return;
         }
-        for c in &self.snapshot.connections {
-            let line = format!(
-                "{:<5} {:>6}  {:<12} pid {:>7}  {}",
-                c.protocol,
-                c.local_port,
-                c.state,
-                c.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
-                truncate(&c.remote, 40)
+        let tcp = connections
+            .iter()
+            .filter(|c| c.protocol.eq_ignore_ascii_case("TCP"))
+            .count();
+        let udp = connections
+            .iter()
+            .filter(|c| c.protocol.eq_ignore_ascii_case("UDP"))
+            .count();
+        let established = connections
+            .iter()
+            .filter(|c| c.state.eq_ignore_ascii_case("ESTABLISHED"))
+            .count();
+        let listening = connections
+            .iter()
+            .filter(|c| {
+                c.state.eq_ignore_ascii_case("LISTEN") || c.state.eq_ignore_ascii_case("LISTENING")
+            })
+            .count();
+        let tint = Color::rgba(
+            self.theme.accent.r,
+            self.theme.accent.g,
+            self.theme.accent.b,
+            46,
+        );
+        let mut sx = x;
+        sx += p.pill(
+            &format!("{} total", connections.len()),
+            sx,
+            top,
+            tint,
+            self.theme.fg,
+        ) + 8.0 * s;
+        sx += p.pill(&format!("{tcp} TCP"), sx, top, tint, self.theme.fg) + 8.0 * s;
+        sx += p.pill(&format!("{udp} UDP"), sx, top, tint, self.theme.fg) + 8.0 * s;
+        sx += p.pill(
+            &format!("{established} established"),
+            sx,
+            top,
+            tint,
+            self.theme.fg,
+        ) + 8.0 * s;
+        p.pill(
+            &format!("{listening} listening"),
+            sx,
+            top,
+            tint,
+            self.theme.fg,
+        );
+
+        let header_y = top + 34.0 * s;
+        let cols = [70.0 * s, 110.0 * s, 150.0 * s, 90.0 * s];
+        let headers = ["PROTOCOL", "LOCAL PORT", "STATE", "PID", "REMOTE ADDRESS"];
+        let mut hx = x;
+        for (i, label) in headers.iter().enumerate() {
+            p.text(label, hx, header_y, 10.0, true, self.theme.muted);
+            if i < cols.len() {
+                hx += cols[i];
+            }
+        }
+        p.canvas.fill_rect(
+            Rect::new(x, header_y + 6.0 * s, w, 1.0 * s),
+            self.theme.rule,
+        );
+
+        let row_h = 22.0 * s;
+        let first_y = header_y + 12.0 * s;
+        let visible = ((bottom - first_y) / row_h).floor().max(0.0) as usize;
+        let shown = visible.min(connections.len());
+        let state_x = x + cols[0] + cols[1];
+        let pid_x = state_x + cols[2];
+        let remote_x = pid_x + cols[3];
+        for (i, c) in connections.iter().take(shown).enumerate() {
+            let y = first_y + i as f32 * row_h;
+            p.row(Rect::new(x, y, w, row_h), false, i % 2 == 1);
+            p.text(&c.protocol, x, y + 15.0 * s, 11.0, false, self.theme.fg);
+            p.text(
+                &c.local_port.to_string(),
+                x + cols[0],
+                y + 15.0 * s,
+                11.0,
+                false,
+                self.theme.fg,
             );
-            canvas.draw_text(&self.fonts, &line, x, y, spec);
-            y += 20.0 * self.scale;
+            let state_color = if c.state.eq_ignore_ascii_case("ESTABLISHED") {
+                tint
+            } else if c.state.eq_ignore_ascii_case("LISTEN")
+                || c.state.eq_ignore_ascii_case("LISTENING")
+            {
+                Color::rgba(
+                    self.theme.json_number.r,
+                    self.theme.json_number.g,
+                    self.theme.json_number.b,
+                    60,
+                )
+            } else {
+                Color::rgba(
+                    self.theme.muted.r,
+                    self.theme.muted.g,
+                    self.theme.muted.b,
+                    40,
+                )
+            };
+            p.pill(
+                &truncate(&c.state, 16),
+                state_x,
+                y + 2.0 * s,
+                state_color,
+                self.theme.fg,
+            );
+            p.text(
+                &c.pid
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".to_owned()),
+                pid_x,
+                y + 15.0 * s,
+                11.0,
+                false,
+                self.theme.fg,
+            );
+            p.text(
+                &truncate(&c.remote, 60),
+                remote_x,
+                y + 15.0 * s,
+                11.0,
+                false,
+                self.theme.fg,
+            );
+        }
+        if shown < connections.len() {
+            p.text(
+                &format!("showing {shown} of {} connections", connections.len()),
+                x,
+                bottom - 2.0 * s,
+                10.0,
+                false,
+                self.theme.muted,
+            );
         }
     }
 
@@ -2553,23 +3240,6 @@ impl App {
             let line = format!("{:<40} {}", truncate(&service.name, 40), service.state);
             canvas.draw_text(&self.fonts, &line, x, y, spec);
             y += 20.0 * self.scale;
-        }
-    }
-
-    fn sparkline(&self, canvas: &mut Canvas, values: &[f32], x: f32, y: f32, w: f32, h: f32) {
-        if values.len() < 2 {
-            return;
-        }
-        let min = values.iter().copied().fold(f32::MAX, f32::min);
-        let max = values.iter().copied().fold(f32::MIN, f32::max);
-        let range = (max - min).max(1e-6);
-        let bar = (w / values.len() as f32).max(1.0);
-        for (i, value) in values.iter().enumerate() {
-            let height = ((*value - min) / range * h).max(1.0);
-            canvas.fill_rect(
-                Rect::new(x + i as f32 * bar, y + h - height, bar, height),
-                self.theme.accent,
-            );
         }
     }
 }
@@ -2736,10 +3406,27 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         .recv()
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
     let mut app = App::new(first, capabilities, rx, source_name);
-    if theme == "light" {
-        app.theme = Theme::light();
-        app.theme_auto = false;
-    }
+    // Golden renders must not depend on the user's config or last session:
+    // every byte comes from the scripted source and this explicit spec. This
+    // also keeps `--render` and the in-process golden test byte-identical even
+    // though unit tests redirect `config_dir` to a private temp directory.
+    app.settings = crate::settings::Settings::default();
+    app.sort_mode = app.settings.sort_mode;
+    app.only_my_processes = false;
+    app.hide_system = false;
+    app.tab = Tab::Processes;
+    app.sort = SortKey::Cpu;
+    app.sort_ascending = false;
+    app.selection = None;
+    app.paused = false;
+    let (render_theme, choice) = match theme.as_str() {
+        "light" => (Theme::light(), crate::settings::ThemeChoice::Light),
+        "medium" => (Theme::medium(), crate::settings::ThemeChoice::Medium),
+        _ => (Theme::dark(), crate::settings::ThemeChoice::Dark),
+    };
+    app.theme = render_theme;
+    app.theme_auto = false;
+    app.settings.theme = choice;
     app.width = width as f32;
     app.height = height as f32;
     app.scale = 1.0;
@@ -2891,6 +3578,211 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_title_bar_filter_focuses_it() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let names = tab_names();
+        let lay = titlebar::layout(&app.fonts, &names, app.width, app.scale);
+        let r = lay.search;
+        app.on_event(
+            Event::MouseDown {
+                x: r.x + r.w / 2.0,
+                y: r.y + r.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.search_focus, "search box click did not focus");
+    }
+
+    #[test]
+    fn typing_into_the_focused_filter_accumulates_text() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.search_focus = true;
+        app.on_event(Event::Text("q".into()), &mut host);
+        app.on_event(Event::Text("w".into()), &mut host);
+        assert_eq!(app.search, "qw");
+    }
+
+    #[test]
+    fn help_button_and_close_button_work() {
+        let mut app = app();
+        app.run_footer_action(0);
+        assert!(app.show_help);
+        assert_eq!(app.active_overlay(), Some(Overlay::Help));
+        assert!(app.overlay_close_rect().is_some());
+        app.close_overlay();
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn confirm_modal_buttons_and_close_exist() {
+        let mut app = app();
+        app.pending = Some(PendingKill {
+            id: app.snapshot.processes[0].id,
+            force: false,
+        });
+        assert_eq!(app.confirm_rects().len(), 2);
+        assert!(app.overlay_close_rect().is_some());
+        app.close_overlay();
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn menu_close_button_dismisses_the_menu() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.menu = Some(MenuState {
+            id: app.snapshot.processes[0].id,
+            x: 400.0,
+            y: 120.0,
+        });
+        let r = app.overlay_close_rect().expect("a menu has a close button");
+        app.on_event(
+            Event::MouseDown {
+                x: r.x + r.w / 2.0,
+                y: r.y + r.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.menu.is_none());
+        assert_eq!(app.active_overlay(), None);
+    }
+
+    #[test]
+    fn escape_closes_about_and_settings() {
+        let mut app = app();
+        app.show_about = true;
+        app.show_settings = true;
+        app.on_event(
+            Event::KeyDown {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            },
+            &mut NullHost::default(),
+        );
+        assert!(!app.show_about);
+        assert!(!app.show_settings);
+    }
+
+    #[test]
+    fn clicking_outside_a_popup_dismisses_it() {
+        let mut app = app();
+        app.show_help = true;
+        app.on_event(
+            Event::MouseDown {
+                x: 100.0,
+                y: 300.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut NullHost::default(),
+        );
+        assert!(!app.show_help);
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn clicking_a_popup_body_does_not_open_the_context_menu() {
+        let mut app = app();
+        app.tab = Tab::Processes;
+        app.show_help = true;
+        let r = app.text_panel_rect();
+        app.on_event(
+            Event::MouseDown {
+                x: r.x + 20.0,
+                y: r.y + 100.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut NullHost::default(),
+        );
+        assert!(app.show_help);
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn help_panel_geometry_matches_the_drawn_panel() {
+        let mut app = app();
+        app.show_help = true;
+        let panel = app.text_panel_rect();
+        let (overlay, kind) = app.overlay_rect().expect("help is an overlay");
+        assert_eq!(kind, Overlay::Help);
+        assert_eq!(panel, overlay);
+        let close = app.overlay_close_rect().expect("help has a close button");
+        assert!(panel.contains(crate::gfx::geom::Point {
+            x: close.x + close.w / 2.0,
+            y: close.y + close.h / 2.0,
+        }));
+    }
+
+    #[test]
+    fn footer_buttons_still_work_while_a_popup_is_open() {
+        let mut app = app();
+        app.show_help = true;
+        let (r, _) = app.footer_rects()[1];
+        app.on_event(
+            Event::MouseDown {
+                x: r.x + r.w / 2.0,
+                y: r.y + r.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut NullHost::default(),
+        );
+        assert!(!app.show_help);
+        assert!(app.show_about);
+    }
+
+    fn click_shield(app: &mut App, host: &mut NullHost) {
+        let names = tab_names();
+        let lay = titlebar::layout(&app.fonts, &names, app.width, app.scale);
+        let r = lay.shield;
+        app.on_event(
+            Event::MouseDown {
+                x: r.x + r.w / 2.0,
+                y: r.y + r.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            host,
+        );
+    }
+
+    #[test]
+    fn shield_button_relaunches_elevated_and_quits() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        click_shield(&mut app, &mut host);
+        assert_eq!(host.elevate_calls, 1);
+        assert!(host.quit_requested);
+    }
+
+    #[test]
+    fn shield_button_reports_a_declined_prompt_without_quitting() {
+        let mut app = app();
+        let mut host = NullHost {
+            elevate_error: Some("elevation declined".into()),
+            ..NullHost::default()
+        };
+        click_shield(&mut app, &mut host);
+        assert_eq!(host.elevate_calls, 1);
+        assert!(!host.quit_requested);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn shield_button_does_nothing_when_already_elevated() {
+        let mut app = app();
+        let mut host = NullHost {
+            elevated: true,
+            ..NullHost::default()
+        };
+        click_shield(&mut app, &mut host);
+        assert_eq!(host.elevate_calls, 0);
+        assert!(!host.quit_requested);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
     fn context_menu_actions_are_bounded_and_copy_the_pid() {
         let mut app = app();
         let mut host = NullHost::default();
@@ -2914,6 +3806,10 @@ mod tests {
     #[test]
     fn theme_cycles_through_three_choices() {
         let mut app = app();
+        // Start from a known theme: the initial one otherwise follows the OS
+        // preference, which is not something this unit test controls.
+        app.theme = Theme::dark();
+        app.theme_auto = false;
         assert_eq!(app.theme.bg, Theme::dark().bg);
         app.cycle_theme();
         assert_eq!(app.theme.bg, Theme::light().bg);

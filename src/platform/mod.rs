@@ -126,6 +126,14 @@ pub trait Host {
     fn toggle_maximize(&mut self);
     fn quit(&mut self);
 
+    /// Relaunch the app with administrator privileges. `Ok(())` means a new
+    /// elevated instance was started (the caller should then quit this one);
+    /// `Err` explains why it did not happen — a declined UAC prompt, or an OS
+    /// where we deliberately do not attempt a privileged relaunch.
+    fn elevate(&mut self) -> std::result::Result<(), String>;
+    /// Whether this process already holds an elevated token.
+    fn is_elevated(&self) -> bool;
+
     /// Ask for animation frames ([`Event::Frame`]) while `on`, and to stop when
     /// `off`. The heartbeat is a ~25 Hz clock — fine for a caret blink, far too
     /// slow for a glide — so a platform that can run a faster one should, and
@@ -190,7 +198,7 @@ pub fn set_launch_at_login(enabled: bool) -> std::result::Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub fn set_launch_at_login(_enabled: bool) -> Result<(), String> {
+pub fn set_launch_at_login(_enabled: bool) -> std::result::Result<(), String> {
     Ok(())
 }
 
@@ -582,6 +590,12 @@ pub struct NullHost {
     pub save_file: Option<std::path::PathBuf>,
     /// Last URL passed to `open_url` (tests assert on it).
     pub opened_url: Option<String>,
+    /// Simulated result of `elevate`; `None` means success.
+    pub elevate_error: Option<String>,
+    /// How many times `elevate` was called.
+    pub elevate_calls: usize,
+    /// Reported by `is_elevated`, so tests can cover the already-elevated path.
+    pub elevated: bool,
 }
 
 impl Host for NullHost {
@@ -606,6 +620,16 @@ impl Host for NullHost {
     fn toggle_maximize(&mut self) {}
     fn quit(&mut self) {
         self.quit_requested = true;
+    }
+    fn elevate(&mut self) -> std::result::Result<(), String> {
+        self.elevate_calls += 1;
+        match &self.elevate_error {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
+    }
+    fn is_elevated(&self) -> bool {
+        self.elevated
     }
     fn set_animating(&mut self, on: bool) {
         self.animating = on;

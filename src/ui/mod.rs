@@ -5,5 +5,6 @@ pub mod event;
 pub mod keymap;
 pub mod menu;
 pub mod overlay;
+pub mod panel;
 pub mod scroll;
 pub mod titlebar;
