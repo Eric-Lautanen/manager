@@ -196,6 +196,21 @@ commandments: when we deviate, we say why here.
 - Any click in the title bar (including the filter box) clears the row highlight and closes the
   menu, as do header clicks and Esc.
 
+## 2026-12-08 — footer controls and full audit
+
+- **Click-to-clear:** any click on the title bar, footer, scrollbar, column header, other tab,
+  or blank space below the last row clears the row highlight and closes the action menu; Esc does
+  too. Only clicking a process row selects it.
+- **Action menu:** items are larger, highlight on hover, and can be activated with ↑/↓/Enter or
+  keys 1–6 as well as the mouse. The list stays frozen while the menu is open.
+- **Footer:** `? Help`, `i About`, `◐ Theme` and `⚙ Settings` on the right, opposite the live
+  status. The settings popover persists theme, launch-at-login, auto-update, start-minimized,
+  lazy sort, only-my-processes and hide-system choices to `manager.cfg`.
+- **Audit:** see `docs/AUDIT.md`. Strict clippy/fmt, no suppressions, no dependencies, `unsafe`
+  isolated with SAFETY notes; startup expects replaced with graceful exits; audit writes locked;
+  sampler ring reduced to scalar samples; glyph cache bounded and trimmed. Idle working set
+  dropped from ~55 MB to ~21 MB.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

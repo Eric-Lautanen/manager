@@ -209,8 +209,21 @@ impl FontSystem {
                 })
                 .or_else(|| face.glyph(ch, size))
         };
-        self.cache.borrow_mut().insert(key, g.clone());
+        // Bound the cache: a monitor repaints forever, and an unbounded glyph cache across
+        // sizes is a slow leak. 4096 entries covers all the text a window can show.
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(key, g.clone());
         g
+    }
+
+    /// Drop cached rasters and mapped fallback fonts. Called periodically so idle working set
+    /// does not keep OS font mappings alive; the next draw rebuilds what it needs.
+    pub fn trim(&mut self) {
+        self.cache.borrow_mut().clear();
+        *self.fallback.borrow_mut() = None;
     }
 
     /// The em-space box a procedural glyph is drawn into, sized from the face

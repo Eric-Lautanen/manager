@@ -241,6 +241,7 @@ fn execute(args: Vec<String>) -> Result<(), String> {
                 println!("only_my_processes = {}", settings.only_my_processes);
                 println!("hide_system = {}", settings.hide_system);
                 println!("theme = {:?}", settings.theme);
+                println!("auto_update = {}", settings.auto_update);
             }
             return Ok(());
         }

@@ -58,7 +58,7 @@ pub struct Sampler<S: Source, C: Clock> {
     source: S,
     clock: C,
     previous: Option<Snapshot>,
-    history: Ring<Snapshot>,
+    history: Ring<HistoryPoint>,
     exited: Vec<ExitedRecord>,
     tick_count: u64,
 }
@@ -75,7 +75,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
         }
     }
 
-    pub fn history(&self) -> &Ring<Snapshot> {
+    pub fn history(&self) -> &Ring<HistoryPoint> {
         &self.history
     }
 
@@ -207,33 +207,20 @@ impl<S: Source, C: Clock> Sampler<S, C> {
             snap.lists = crate::sys::system_lists::collect();
         }
         self.tick_count += 1;
-        let mut points: Vec<HistoryPoint> = self
-            .history
-            .iter()
-            .map(|s| HistoryPoint {
-                cpu: s.system.cpu_total,
-                mem_used: s.system.mem_used,
-                disk_read: s.system.disk_read_bps,
-                net_rx: s.system.net_rx_bps,
-            })
-            .collect();
-        points.push(HistoryPoint {
+        let current = HistoryPoint {
             cpu: snap.system.cpu_total,
             mem_used: snap.system.mem_used,
             disk_read: snap.system.disk_read_bps,
             net_rx: snap.system.net_rx_bps,
-        });
+        };
+        // The ring holds only per-tick scalar samples, not whole snapshots: 512 copies of
+        // 200 process records was the largest contributor to idle RAM.
+        self.history.push(current);
+        let mut points: Vec<HistoryPoint> = self.history.iter().copied().collect();
         if points.len() > HISTORY_POINTS {
             points.drain(..points.len() - HISTORY_POINTS);
         }
         snap.history = points;
-        // The ring only needs the fields used to compute the next delta. Keeping each
-        // snapshot's full nested history made memory grow quadratically.
-        let mut stored = snap.clone();
-        stored.history.clear();
-        stored.connections.clear();
-        stored.lists = crate::model::SystemLists::default();
-        self.history.push(stored);
         self.previous = Some(snap.clone());
     }
 }

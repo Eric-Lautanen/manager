@@ -37,6 +37,9 @@ pub struct Settings {
     pub sort_mode: SortMode,
     pub only_my_processes: bool,
     pub hide_system: bool,
+    /// Whether the app may check for updates. The updater itself is deferred; the preference
+    /// is stored now so it is ready when that lands.
+    pub auto_update: bool,
     pub theme: ThemeChoice,
     unknown: BTreeMap<String, String>,
 }
@@ -53,6 +56,7 @@ impl Default for Settings {
             only_my_processes: false,
             hide_system: false,
             theme: ThemeChoice::Auto,
+            auto_update: true,
             unknown: BTreeMap::new(),
         }
     }
@@ -111,6 +115,10 @@ impl Settings {
                     s.only_my_processes = value.eq_ignore_ascii_case("true") || value == "1"
                 }
                 "hide_system" => s.hide_system = value.eq_ignore_ascii_case("true") || value == "1",
+                "auto_update" => {
+                    s.auto_update =
+                        !matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "off")
+                }
                 "theme" => {
                     s.theme = match value.to_ascii_lowercase().as_str() {
                         "light" => ThemeChoice::Light,
@@ -132,7 +140,7 @@ impl Settings {
         let dir = config.parent().unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(dir)?;
         let mut text = format!(
-            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\ntheme = {}\n",
+            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\ntheme = {}\nauto_update = {}\n",
             self.launch_at_login,
             self.start_minimized,
             self.refresh_ms,
@@ -152,6 +160,7 @@ impl Settings {
                 ThemeChoice::Medium => "medium",
                 ThemeChoice::Dark => "dark",
             },
+            self.auto_update,
         );
         for (key, value) in &self.unknown {
             text.push_str(&format!("{key} = {value}\n"));
@@ -202,16 +211,16 @@ impl Settings {
                     _ => return Err("theme must be auto, light, medium or dark".into()),
                 };
             }
-            "only_my_processes" | "hide_system" => {
+            "auto_update" | "only_my_processes" | "hide_system" => {
                 let on = match value {
                     "true" | "1" | "on" => true,
                     "false" | "0" | "off" => false,
                     _ => return Err(format!("{key} must be true or false")),
                 };
-                if key == "only_my_processes" {
-                    self.only_my_processes = on;
-                } else {
-                    self.hide_system = on;
+                match key {
+                    "only_my_processes" => self.only_my_processes = on,
+                    "hide_system" => self.hide_system = on,
+                    _ => self.auto_update = on,
                 }
             }
             _ => {

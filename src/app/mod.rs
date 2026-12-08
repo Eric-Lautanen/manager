@@ -205,6 +205,8 @@ struct PendingKill {
     force: bool,
 }
 
+const MENU_ITEM_H: f32 = 28.0;
+const FOOTER_LABELS: [&str; 4] = ["? Help", "i About", "◐ Theme", "⚙ Settings"];
 const MENU_ITEMS: [&str; 6] = [
     "End task",
     "Force kill",
@@ -326,6 +328,7 @@ fn save_session(s: &Session) {
 
 pub struct App {
     fonts: FontSystem,
+    last_font_trim: i64,
     theme: Theme,
     theme_auto: bool,
     snapshot: Snapshot,
@@ -356,6 +359,7 @@ pub struct App {
     scale: f32,
     hover_title: Option<TitleHit>,
     hover_row: Option<ProcessId>,
+    hover_menu: Option<usize>,
     mouse_idle_ticks: u64,
     menu: Option<MenuState>,
     pending: Option<PendingKill>,
@@ -364,6 +368,10 @@ pub struct App {
     show_why: bool,
     show_slow: bool,
     show_about: bool,
+    show_settings: bool,
+    footer_hover: Option<usize>,
+    settings_hover: Option<usize>,
+    settings: crate::settings::Settings,
     palette_open: bool,
     palette_query: String,
     palette_index: usize,
@@ -418,6 +426,7 @@ impl App {
         };
         Self {
             fonts: FontSystem::load_embedded(),
+            last_font_trim: 0,
             theme: match settings.theme {
                 crate::settings::ThemeChoice::Light => Theme::light(),
                 crate::settings::ThemeChoice::Medium => Theme::medium(),
@@ -459,6 +468,7 @@ impl App {
             scale: 1.0,
             hover_title: None,
             hover_row: None,
+            hover_menu: None,
             mouse_idle_ticks: 0,
             menu: None,
             pending: None,
@@ -467,6 +477,10 @@ impl App {
             show_why: false,
             show_slow: false,
             show_about: false,
+            show_settings: false,
+            footer_hover: None,
+            settings_hover: None,
+            settings: settings.clone(),
             palette_open: false,
             palette_query: String::new(),
             palette_index: 0,
@@ -821,6 +835,15 @@ impl App {
                 changed = true;
             }
         }
+        if self
+            .snapshot
+            .taken_at_wall
+            .saturating_sub(self.last_font_trim)
+            > 10
+        {
+            self.fonts.trim();
+            self.last_font_trim = self.snapshot.taken_at_wall;
+        }
         self.update_smoothing();
         self.update_leader();
         if !self.alert_rules.is_empty() {
@@ -967,7 +990,7 @@ impl App {
             return Vec::new();
         };
         let w = 210.0 * self.scale;
-        let item_h = 24.0 * self.scale;
+        let item_h = MENU_ITEM_H * self.scale;
         let h = MENU_ITEMS.len() as f32 * item_h;
         let x = menu.x.min(self.width - w - 4.0).max(4.0);
         let y = menu.y.min(self.height - h - 4.0).max(4.0);
@@ -978,6 +1001,7 @@ impl App {
 
     fn run_menu_action(&mut self, index: usize, host: &mut dyn Host) {
         let Some(menu) = self.menu.take() else { return };
+        self.hover_menu = None;
         self.selection = Some(menu.id);
         match index {
             0 => {
@@ -1034,6 +1058,35 @@ impl App {
     }
 
     fn on_key(&mut self, key: Key, mods: Modifiers, host: &mut dyn Host) {
+        if self.menu.is_some() {
+            match key {
+                Key::Escape => {
+                    self.menu = None;
+                    self.hover_menu = None;
+                }
+                Key::Up => {
+                    let index = self.hover_menu.unwrap_or(0).saturating_sub(1);
+                    self.hover_menu = Some(index);
+                }
+                Key::Down => {
+                    let index = (self.hover_menu.unwrap_or(0) + 1).min(MENU_ITEMS.len() - 1);
+                    self.hover_menu = Some(index);
+                }
+                Key::Enter => {
+                    if let Some(index) = self.hover_menu {
+                        self.run_menu_action(index, host);
+                    }
+                }
+                Key::Char(c) if ('1'..='6').contains(&c) => {
+                    let index = c as usize - '1' as usize;
+                    if index < MENU_ITEMS.len() {
+                        self.run_menu_action(index, host);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.goto.is_some() {
             match key {
                 Key::Escape => self.goto = None,
@@ -1189,6 +1242,7 @@ impl App {
                 self.show_slow = false;
                 self.selection = None;
                 self.menu = None;
+                self.hover_menu = None;
             }
             Key::F(1) => self.show_help = !self.show_help,
             Key::F(2) => self.show_about = !self.show_about,
@@ -1196,6 +1250,94 @@ impl App {
             Key::F(5) => self
                 .refresh
                 .store(true, std::sync::atomic::Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        let _ = self.settings.save();
+    }
+
+    fn persist_theme(&mut self) {
+        self.settings.theme = if self.theme.bg == Theme::light().bg {
+            crate::settings::ThemeChoice::Light
+        } else if self.theme.bg == Theme::medium().bg {
+            crate::settings::ThemeChoice::Medium
+        } else {
+            crate::settings::ThemeChoice::Dark
+        };
+        self.persist_settings();
+    }
+
+    fn footer_rects(&self) -> Vec<(Rect, usize)> {
+        let widths = [68.0, 76.0, 84.0, 104.0];
+        let gap = 6.0 * self.scale;
+        let total: f32 =
+            widths.iter().sum::<f32>() * self.scale + gap * (FOOTER_LABELS.len() - 1) as f32;
+        let mut x = self.width - 10.0 * self.scale - total;
+        let y = self.height - FOOTER_H * self.scale + 2.0 * self.scale;
+        let h = FOOTER_H * self.scale - 4.0 * self.scale;
+        let mut out = Vec::new();
+        for (i, w) in widths.iter().enumerate() {
+            let width = *w * self.scale;
+            out.push((Rect::new(x, y, width, h), i));
+            x += width + gap;
+        }
+        out
+    }
+
+    fn settings_labels(&self) -> Vec<String> {
+        let on = |value: bool| if value { "on" } else { "off" };
+        vec![
+            format!("Theme: {:?}", self.settings.theme),
+            format!("Launch at login: {}", on(self.settings.launch_at_login)),
+            format!("Auto update: {}", on(self.settings.auto_update)),
+            format!("Start minimized: {}", on(self.settings.start_minimized)),
+            format!(
+                "Lazy sort: {}",
+                on(self.sort_mode == crate::settings::SortMode::Lazy)
+            ),
+            format!("Only my processes: {}", on(self.only_my_processes)),
+            format!("Hide system: {}", on(self.hide_system)),
+        ]
+    }
+
+    fn settings_rects(&self) -> Vec<(Rect, usize)> {
+        let w = 250.0 * self.scale;
+        let item_h = 26.0 * self.scale;
+        let x = self.width - w - 12.0 * self.scale;
+        let y = self.height - FOOTER_H * self.scale - 7.0 * item_h - 8.0 * self.scale;
+        (0..7)
+            .map(|i| (Rect::new(x, y + i as f32 * item_h, w, item_h), i))
+            .collect()
+    }
+
+    fn run_settings_action(&mut self, index: usize) {
+        match index {
+            0 => self.cycle_theme(),
+            1 => self.settings.launch_at_login = !self.settings.launch_at_login,
+            2 => self.settings.auto_update = !self.settings.auto_update,
+            3 => self.settings.start_minimized = !self.settings.start_minimized,
+            4 => {
+                self.sort_mode = if self.sort_mode == crate::settings::SortMode::Lazy {
+                    crate::settings::SortMode::Responsive
+                } else {
+                    crate::settings::SortMode::Lazy
+                }
+            }
+            5 => self.only_my_processes = !self.only_my_processes,
+            6 => self.hide_system = !self.hide_system,
+            _ => {}
+        }
+        self.persist_settings();
+    }
+
+    fn run_footer_action(&mut self, index: usize) {
+        match index {
+            0 => self.show_help = !self.show_help,
+            1 => self.show_about = !self.show_about,
+            2 => self.cycle_theme(),
+            3 => self.show_settings = !self.show_settings,
             _ => {}
         }
     }
@@ -1209,6 +1351,7 @@ impl App {
         } else {
             Theme::light()
         };
+        self.persist_theme();
     }
 
     fn set_tab(&mut self, tab: Tab) {
@@ -1374,6 +1517,15 @@ impl App {
     }
 
     fn paint_status(&self, canvas: &mut Canvas) {
+        let footer_y = self.height - FOOTER_H * self.scale;
+        canvas.fill_rect(
+            Rect::new(0.0, footer_y, self.width, FOOTER_H * self.scale),
+            self.theme.code_bg,
+        );
+        canvas.fill_rect(
+            Rect::new(0.0, footer_y, self.width, self.scale.max(1.0)),
+            self.theme.rule,
+        );
         let stream = if self.paused {
             "paused"
         } else if self.hover_list {
@@ -1438,20 +1590,54 @@ impl App {
                 color: self.theme.muted,
             },
         );
+        for ((r, index), label) in self.footer_rects().iter().zip(FOOTER_LABELS.iter()) {
+            let hovered = self.footer_hover == Some(*index);
+            canvas.fill_rounded_rect(*r, 4.0 * self.scale, self.theme.sel);
+            if hovered {
+                canvas.fill_rounded_rect(
+                    *r,
+                    4.0 * self.scale,
+                    Color::rgba(
+                        self.theme.accent.r,
+                        self.theme.accent.g,
+                        self.theme.accent.b,
+                        46,
+                    ),
+                );
+            }
+            canvas.draw_text(
+                &self.fonts,
+                label,
+                r.x + 8.0 * self.scale,
+                r.y + 16.0 * self.scale,
+                TextSpec {
+                    size: 11.0 * self.scale,
+                    style: FontStyle::Regular,
+                    color: if hovered {
+                        self.theme.fg
+                    } else {
+                        self.theme.muted
+                    },
+                },
+            );
+        }
     }
 
     fn paint_overlay(&self, canvas: &mut Canvas) {
         if self.menu.is_some() {
             let rects = self.menu_rects();
             if let Some((r, _)) = rects.first() {
-                let h = rects.len() as f32 * 24.0 * self.scale;
+                let h = rects.len() as f32 * MENU_ITEM_H * self.scale;
                 canvas.fill_rect(Rect::new(r.x, r.y, r.w, h), self.theme.code_bg);
                 canvas.fill_rect(
                     Rect::new(r.x, r.y, r.w, 2.0 * self.scale),
                     self.theme.accent,
                 );
             }
-            for ((r, _index), label) in rects.iter().zip(MENU_ITEMS.iter()) {
+            for ((r, index), label) in rects.iter().zip(MENU_ITEMS.iter()) {
+                if self.hover_menu == Some(*index) {
+                    canvas.fill_rect(*r, self.theme.sel);
+                }
                 canvas.draw_text(
                     &self.fonts,
                     label,
@@ -1465,6 +1651,36 @@ impl App {
                 );
             }
             return;
+        }
+        if self.show_settings {
+            let rects = self.settings_rects();
+            let labels = self.settings_labels();
+            if let Some((r, _)) = rects.first() {
+                canvas.fill_rect(
+                    Rect::new(r.x, r.y, r.w, rects.len() as f32 * r.h),
+                    self.theme.code_bg,
+                );
+                canvas.fill_rect(
+                    Rect::new(r.x, r.y, r.w, 2.0 * self.scale),
+                    self.theme.accent,
+                );
+            }
+            for ((r, index), label) in rects.iter().zip(labels.iter()) {
+                if self.settings_hover == Some(*index) {
+                    canvas.fill_rect(*r, self.theme.sel);
+                }
+                canvas.draw_text(
+                    &self.fonts,
+                    label,
+                    r.x + 10.0 * self.scale,
+                    r.y + 17.0 * self.scale,
+                    TextSpec {
+                        size: 11.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.fg,
+                    },
+                );
+            }
         }
         if let Some(text) = &self.goto {
             let w = 320.0 * self.scale;
@@ -1788,7 +2004,19 @@ impl Handler for App {
                 }
             }
             Event::MouseDown { x, y, button } => {
-                if self.menu.is_some() {
+                if self.show_settings {
+                    self.selection = None;
+                    self.hover_menu = None;
+                    if let Some((_, index)) = self
+                        .settings_rects()
+                        .into_iter()
+                        .find(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
+                    {
+                        self.run_settings_action(index);
+                    } else {
+                        self.show_settings = false;
+                    }
+                } else if self.menu.is_some() {
                     if button == MouseButton::Left {
                         if let Some((_, index)) = self
                             .menu_rects()
@@ -1798,6 +2026,7 @@ impl Handler for App {
                             self.run_menu_action(index, host);
                         } else {
                             self.menu = None;
+                            self.hover_menu = None;
                         }
                     }
                 } else if y <= titlebar::HEIGHT * self.scale {
@@ -1815,6 +2044,24 @@ impl Handler for App {
                         TitleHit::Close => host.quit(),
                         _ => {}
                     }
+                } else if y >= self.height - FOOTER_H * self.scale {
+                    self.selection = None;
+                    self.menu = None;
+                    self.hover_menu = None;
+                    if button == MouseButton::Left {
+                        if let Some((_, index)) = self
+                            .footer_rects()
+                            .into_iter()
+                            .find(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
+                        {
+                            self.run_footer_action(index);
+                        }
+                    }
+                } else if self.tab != Tab::Processes {
+                    // Clicking any other tab's content is outside the process table.
+                    self.selection = None;
+                    self.menu = None;
+                    self.hover_menu = None;
                 } else if y < ROW_Y * self.scale {
                     // A header click also clears any selection made by a previous row click.
                     self.selection = None;
@@ -1840,6 +2087,8 @@ impl Handler for App {
                     && y >= ROW_Y * self.scale
                     && y <= self.height - FOOTER_H * self.scale
                 {
+                    self.selection = None;
+                    self.menu = None;
                     let viewport = self.scroll.viewport_height.max(1.0);
                     let content = self.scroll.content_height.max(viewport);
                     let track_h =
@@ -1876,12 +2125,40 @@ impl Handler for App {
                         } else {
                             self.selection = Some(id);
                             self.menu = Some(MenuState { id, x, y });
+                            self.hover_menu = None;
                         }
+                    } else {
+                        // Blank space below the last row is outside the table.
+                        self.selection = None;
+                        self.menu = None;
                     }
+                } else {
+                    self.selection = None;
+                    self.menu = None;
                 }
             }
             Event::MouseMove { x, y } => {
                 self.mouse_idle_ticks = 0;
+                if self.menu.is_some() {
+                    self.hover_menu = self
+                        .menu_rects()
+                        .iter()
+                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }));
+                }
+                self.settings_hover = if self.show_settings {
+                    self.settings_rects()
+                        .iter()
+                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
+                } else {
+                    None
+                };
+                self.footer_hover = if y >= self.height - FOOTER_H * self.scale {
+                    self.footer_rects()
+                        .iter()
+                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
+                } else {
+                    None
+                };
                 if self.scroll_drag {
                     let viewport = self.scroll.viewport_height.max(1.0);
                     let content = self.scroll.content_height.max(viewport);
@@ -2361,10 +2638,22 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// Spawn the sampler worker and open the real window.
 pub fn run_gui() -> ! {
-    let source = make_source("real").expect("real source must be available");
+    let source = match make_source("real") {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("manager: {e}");
+            std::process::exit(1);
+        }
+    };
     let source_name = source.name();
     let mut sampler = Sampler::new(source, SystemClock);
-    let first = sampler.tick().expect("first sample");
+    let first = match sampler.tick() {
+        Ok(snap) => snap,
+        Err(e) => {
+            eprintln!("manager: first sample failed: {e}");
+            std::process::exit(1);
+        }
+    };
     let capabilities = sampler.capabilities();
     let (tx, rx) = mpsc::channel::<Snapshot>();
     let interval = Settings::load().refresh_ms.max(100);
@@ -2542,6 +2831,42 @@ mod tests {
         let id = app.snapshot.processes[0].id;
         let value = app.smooth_for(id, Some(0.0));
         assert!(value > 30.0 && value < 70.0, "smoothed value {value}");
+    }
+
+    #[test]
+    fn clicks_outside_the_table_clear_the_highlight() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.selection = Some(app.snapshot.processes[0].id);
+        app.on_event(
+            Event::MouseDown {
+                x: 10.0,
+                y: 10.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.selection.is_none());
+        app.selection = Some(app.snapshot.processes[0].id);
+        app.on_event(
+            Event::MouseDown {
+                x: 300.0,
+                y: app.height - 10.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn footer_and_settings_have_stable_hit_regions() {
+        let app = app();
+        assert_eq!(app.footer_rects().len(), FOOTER_LABELS.len());
+        assert_eq!(app.settings_rects().len(), app.settings_labels().len());
+        for (r, _) in app.footer_rects() {
+            assert!(r.right() <= app.width + 0.5);
+        }
     }
 
     #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — footer, audit and memory
+
+- Persistent footer controls (help, about, theme, settings) with a settings popover.
+- Clicks anywhere outside the process table clear the row highlight; menu keyboard/hover support.
+- Full code audit: no panics on startup, locked audit writes, bounded font cache, and a scalar
+  sampler ring reducing idle RAM from ~55 MB to ~21 MB. See docs/AUDIT.md.
+
 ## Unreleased — menu freeze
 
 - The process list stays frozen while the action menu is open and applies held snapshots on close.
