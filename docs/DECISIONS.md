@@ -357,6 +357,33 @@ commandments: when we deviate, we say why here.
   extraction was verified visually on this machine; CBDT/COLR-v0 icon fonts and macOS/Linux
   per-process icons remain out of scope.
 
+## 2026-12-08 — layout polish and clean GUI verification
+
+- **Confirm dialog:** the warning pill and the 18 px pid line were only 30 px apart, so the
+  pid glyphs overlapped the badge. Replaced the incremental `y += ...` chain with explicit
+  offsets from a single `y0` (pill 0, pid 42, affects 66, diagnosis 86/102, buttons at the
+  panel bottom). Also fixed `affects 1 processes` → `process`/`processes`.
+- **Header rhythm:** `ROW_Y` was `HEADER_Y + 26` (73), leaving a whole empty line between the
+  column header and the first process row. Now `HEADER_Y + 10` (57): the header text baseline
+  is 47 and the first row's baseline `ROW_Y + 19 = 76`, i.e. 29 px — the same 28 px rhythm as
+  between process rows. `ROW_Y` is shared by hit-testing, cursor band, scroll geometry and
+  keyboard scrolling, so all of them stay in sync.
+- **Tree indentation:** `RowView` carries an unscaled `indent` (20 px for expanded app groups,
+  `depth * 16` for tree nodes). `paint_rows` shifts the icon and NAME text by it and draws a
+  quiet vertical spine + elbow in `theme.rule`. Leading spaces were removed from labels and
+  the name truncation now subtracts the indent so long names cannot spill into the next column.
+  Other columns stay aligned, as in Windows Task Manager.
+- **Small polish while auditing:** an explicit "No processes match this filter." empty state;
+  the alert line now sits on an opaque pill so it cannot overlap the last row; `sc query`
+  states are normalised from `4 RUNNING` to `Running`.
+- **Verification harness:** the PowerShell scripts used to launch the app spawned visible
+  consoles that overlapped the window and stole clicks, which made captures and click tests
+  flaky. They now call `ShowWindow(GetConsoleWindow(), SW_HIDE)`, avoid nested `powershell
+  -File` calls (capture is inlined), and pin the app `HWND_TOPMOST` for the duration of the
+  run. This is a tooling-only change; no product code was altered for it.
+- **Unverified:** the confirm dialog was verified visually in both dark and light themes; the
+  admin/elevation UAC path remains unit-tested only.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

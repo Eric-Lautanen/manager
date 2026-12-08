@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — layout polish
+
+- Confirm dialog: fixed the "IRREVERSIBLE" badge overlapping the pid line, corrected
+  "affects 1 processes" grammar, and gave the diagnosis/button rows explicit spacing.
+- Process table: removed the empty-line gap between the column header and the first row
+  (`ROW_Y` now follows the header's text rhythm instead of `HEADER_Y + 26`).
+- Expanded groups and tree children are now genuinely indented with quiet tree guide lines
+  instead of leading spaces in the label; the name truncation accounts for the indent.
+- Added a "No processes match this filter." empty state; alert messages now sit on an opaque
+  pill instead of overlapping the last row.
+- `sc query` states are normalised to "Running"/"Stopped" instead of "4 RUNNING".
+- Verification scripts now hide their console and keep the app topmost, so captures and
+  clicks are no longer disturbed by an overlapping terminal window.
+
 ## Unreleased — scrolling, real icons, ownership and system tabs
 
 - Fixed process-tab scrolling: `paint_rows` used absolute document Y, so wheel input pushed rows

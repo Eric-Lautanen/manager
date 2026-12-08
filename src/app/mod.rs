@@ -34,7 +34,10 @@ const ROW_H: f32 = 28.0;
 const TITLE_H: f32 = 34.0;
 // Leave a quiet gap below the title bar so the header text does not touch its rule.
 const HEADER_Y: f32 = TITLE_H + 13.0;
-const ROW_Y: f32 = HEADER_Y + 26.0; // 172
+// One normal row of rhythm below the header text (baseline HEADER_Y):
+// HEADER_Y + 10 puts the first row's text 29 px below the header's, matching
+// the 28 px between process rows. The old +26 left a whole empty line.
+const ROW_Y: f32 = HEADER_Y + 10.0;
 const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
 const FOOTER_H: f32 = 26.0;
 const MIN_WIDTH: f32 = 640.0;
@@ -165,6 +168,8 @@ struct RowView<'a> {
     cpu: Metric<f32>,
     group: Option<String>,
     is_group: bool,
+    /// Unscaled px to shift the NAME column for a tree/expanded-group child.
+    indent: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,6 +655,7 @@ impl App {
                         ),
                         group: None,
                         is_group: false,
+                        indent: 0.0,
                     });
                 }
             }
@@ -717,6 +723,7 @@ impl App {
                             cpu: Metric::Value(self.smooth_for(p.id, p.cpu_pct.value())),
                             group: None,
                             is_group: false,
+                            indent: 0.0,
                         });
                         continue;
                     }
@@ -737,18 +744,20 @@ impl App {
                         ),
                         group: Some(key.clone()),
                         is_group: true,
+                        indent: 0.0,
                     });
                     if open {
                         for member in group.members {
                             rows.push(RowView {
                                 process: member,
-                                label: format!("    {}", member.display_name()),
+                                label: member.display_name(),
                                 memory: member.mem,
                                 cpu: Metric::Value(
                                     self.smooth_for(member.id, member.cpu_pct.value()),
                                 ),
                                 group: Some(key.clone()),
                                 is_group: false,
+                                indent: 20.0,
                             });
                         }
                     }
@@ -861,14 +870,14 @@ impl App {
         rows: &mut Vec<RowView<'a>>,
     ) {
         if ids.contains(&node.process.id) {
-            let indent = "  ".repeat(node.depth);
             rows.push(RowView {
                 process: node.process,
-                label: format!("{indent}{}", node.process.display_name()),
+                label: node.process.display_name(),
                 memory: node.process.mem,
                 cpu: Metric::Value(self.smooth_for(node.process.id, node.process.cpu_pct.value())),
                 group: None,
                 is_group: false,
+                indent: node.depth as f32 * 16.0,
             });
         }
         for child in &node.children {
@@ -1762,6 +1771,27 @@ impl App {
         let first = (self.scroll.offset / row_h) as usize;
         let clip_h = (self.height - FOOTER_H * self.scale - top).max(0.0);
         canvas.set_clip(Some(Rect::new(0.0, top, self.width, clip_h)));
+        if rows.is_empty() {
+            let message = if self.search.trim().is_empty() {
+                "No processes to show."
+            } else {
+                "No processes match this filter."
+            };
+            canvas.draw_text(
+                &self.fonts,
+                message,
+                24.0 * self.scale,
+                top + 26.0 * self.scale,
+                TextSpec {
+                    size: 12.0 * self.scale,
+                    style: FontStyle::Regular,
+                    color: self.theme.muted,
+                },
+            );
+            canvas.set_clip(None);
+            self.paint_scrollbar(canvas, top);
+            return;
+        }
         let spec = TextSpec {
             size: 13.0 * self.scale,
             style: FontStyle::Regular,
@@ -1790,7 +1820,24 @@ impl App {
             }
             let badge_d = 18.0 * self.scale;
             let name_x = 12.0 * self.scale + COLUMN_WIDTHS[0] * self.scale;
-            let badge_x = name_x + 2.0 * self.scale;
+            let indent = row.indent * self.scale;
+            if indent > 0.0 {
+                // Quiet tree guide: a vertical spine plus a short elbow into
+                // the child's icon, instead of leading spaces in the label.
+                let guide_x = name_x + 10.0 * self.scale;
+                let guide = self.theme.rule;
+                canvas.fill_rect(Rect::new(guide_x, y, self.scale.max(1.0), row_h), guide);
+                canvas.fill_rect(
+                    Rect::new(
+                        guide_x,
+                        y + row_h / 2.0,
+                        (indent - 8.0 * self.scale).max(2.0 * self.scale),
+                        self.scale.max(1.0),
+                    ),
+                    guide,
+                );
+            }
+            let badge_x = name_x + 2.0 * self.scale + indent;
             let badge_y = y + (row_h - badge_d) / 2.0;
             let icon = if self.headless {
                 None
@@ -1864,9 +1911,12 @@ impl App {
                     },
                 );
             }
+            let name_chars = ((COLUMN_WIDTHS[1] * self.scale - badge_d - 8.0 * self.scale - indent)
+                / (7.0 * self.scale))
+                .max(8.0) as usize;
             let cols = [
                 p.id.pid.to_string(),
-                truncate(&row.label, 26),
+                truncate(&row.label, name_chars),
                 p.state.as_str().to_owned(),
                 format_cpu(row.cpu),
                 format_bytes(row.memory),
@@ -1902,7 +1952,7 @@ impl App {
                     spec
                 };
                 let text_x = if j == 1 {
-                    x + badge_d + 6.0 * self.scale
+                    x + badge_d + 6.0 * self.scale + indent
                 } else {
                     x
                 };
@@ -2254,11 +2304,22 @@ impl App {
             self.snapshot.own_tick_us,
         );
         if let Some(message) = self.alerts_fired.first() {
+            let text = format!("! {}", truncate(message, 90));
+            let w = self
+                .fonts
+                .measure(FontStyle::Bold, &text, 11.0 * self.scale)
+                + 18.0 * self.scale;
+            let y = self.height - FOOTER_H * self.scale - 24.0 * self.scale;
+            canvas.fill_rounded_rect(
+                Rect::new(8.0 * self.scale, y, w, 20.0 * self.scale),
+                5.0 * self.scale,
+                self.theme.bg,
+            );
             canvas.draw_text(
                 &self.fonts,
-                &format!("alert: {}", truncate(message, 90)),
-                12.0 * self.scale,
-                self.height - FOOTER_H * self.scale - 12.0 * self.scale,
+                &text,
+                17.0 * self.scale,
+                y + 14.0 * self.scale,
                 TextSpec {
                     size: 11.0 * self.scale,
                     style: FontStyle::Bold,
@@ -2691,47 +2752,55 @@ impl App {
             } else {
                 "End task"
             };
-            let mut y = p.panel(r, title) + 10.0 * s;
+            let y0 = p.panel(r, title) + 12.0 * s;
             let warning = Color::rgba(
                 self.theme.error.r,
                 self.theme.error.g,
                 self.theme.error.b,
                 60,
             );
-            p.pill("IRREVERSIBLE", r.x + 16.0 * s, y, warning, self.theme.error);
-            y += 30.0 * s;
+            p.pill(
+                "IRREVERSIBLE",
+                r.x + 16.0 * s,
+                y0,
+                warning,
+                self.theme.error,
+            );
+            // Generous, explicit offsets: an 18 px pid line used to sit only
+            // 30 px below the pill and overlapped its 18 px badge.
             p.text(
                 &format!("pid {}", pending.id.pid),
                 r.x + 16.0 * s,
-                y,
+                y0 + 42.0 * s,
                 18.0,
                 true,
                 self.theme.fg,
             );
-            y += 24.0 * s;
             let affected = act::tree_ids(&self.snapshot, pending.id).len();
             p.text(
-                &format!("affects {affected} processes"),
+                &format!(
+                    "affects {affected} process{}",
+                    if affected == 1 { "" } else { "es" }
+                ),
                 r.x + 16.0 * s,
-                y,
+                y0 + 66.0 * s,
                 12.0,
                 false,
                 self.theme.fg,
             );
-            y += 20.0 * s;
-            for diagnosis in crate::explain::kill_diagnosis(&self.snapshot, pending.id)
+            for (i, diagnosis) in crate::explain::kill_diagnosis(&self.snapshot, pending.id)
                 .iter()
                 .take(2)
+                .enumerate()
             {
                 p.text(
-                    &truncate(&diagnosis.text, 62),
+                    &truncate(&diagnosis.text, 58),
                     r.x + 16.0 * s,
-                    y,
+                    y0 + (86.0 + i as f32 * 16.0) * s,
                     11.0,
                     false,
                     self.theme.muted,
                 );
-                y += 16.0 * s;
             }
             for ((br, index), label) in self
                 .confirm_rects()
@@ -4181,6 +4250,32 @@ mod tests {
             app.on_tick(&mut host);
         }
         assert!(app.tip_text.is_some());
+    }
+
+    #[test]
+    fn expanded_group_children_are_indented() {
+        let mut app = app();
+        app.view_mode = ViewMode::Apps;
+        let groups: Vec<String> = app
+            .rows()
+            .iter()
+            .filter(|row| row.is_group)
+            .filter_map(|row| row.group.clone())
+            .collect();
+        assert!(
+            !groups.is_empty(),
+            "fake:steady should have a multi-process group"
+        );
+        assert!(app.rows().iter().all(|row| row.indent == 0.0));
+        app.expanded.insert(groups[0].clone());
+        let rows = app.rows();
+        let children: Vec<&RowView<'_>> = rows
+            .iter()
+            .filter(|row| row.group.as_deref() == Some(groups[0].as_str()) && !row.is_group)
+            .collect();
+        assert!(!children.is_empty());
+        assert!(children.iter().all(|row| row.indent > 0.0));
+        assert!(children.iter().all(|row| !row.label.starts_with(' ')));
     }
 
     #[test]

@@ -5,6 +5,22 @@ use crate::model::{ServiceItem, StartupItem, SystemLists};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// `sc query` reports "4 RUNNING" / "1 STOPPED". Keep only the word and title-case
+/// it so the Services tab reads like a status, not a raw Win32 constant.
+fn service_state(raw: &str) -> String {
+    let word = raw
+        .split_whitespace()
+        .last()
+        .unwrap_or(raw)
+        .replace('_', " ");
+    let lower = word.to_ascii_lowercase();
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => lower,
+    }
+}
+
 /// Pair `SERVICE_NAME:` and `STATE:` lines from `sc query`.
 pub fn parse_sc_query(text: &str) -> Vec<ServiceItem> {
     let mut out = Vec::new();
@@ -19,7 +35,7 @@ pub fn parse_sc_query(text: &str) -> Vec<ServiceItem> {
             "STATE" if !name.is_empty() => {
                 out.push(ServiceItem {
                     name: name.clone(),
-                    state: value.trim().to_owned(),
+                    state: service_state(value.trim()),
                 });
                 name.clear();
             }
@@ -213,7 +229,7 @@ mod tests {
         let sc = "SERVICE_NAME: RpcSs\n        STATE              : 4 RUNNING\nSERVICE_NAME: Dhcp\n        STATE              : 1 STOPPED\n";
         let parsed = parse_sc_query(sc);
         assert_eq!(parsed.len(), 2);
-        assert!(parsed[0].state.contains("RUNNING"));
+        assert_eq!(parsed[0].state, "Running");
         let systemctl = "  ssh.service  loaded active running OpenSSH Server\n  x.service    loaded inactive dead X\n";
         let parsed = parse_systemctl(systemctl);
         assert_eq!(parsed.len(), 2);
