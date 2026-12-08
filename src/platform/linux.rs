@@ -431,6 +431,7 @@ const KEY_RELEASE: i32 = 3;
 const BUTTON_PRESS: i32 = 4;
 const BUTTON_RELEASE: i32 = 5;
 const MOTION_NOTIFY: i32 = 6;
+const LEAVE_NOTIFY: i32 = 8;
 const FOCUS_IN: i32 = 9;
 const FOCUS_OUT: i32 = 10;
 
@@ -1558,6 +1559,7 @@ unsafe fn handle_event(x: *mut X, ev: &XEvent) {
                 dispatch(x, Event::KeyUp { key, mods });
             }
         }
+        LEAVE_NOTIFY => dispatch(x, Event::MouseLeave),
         BUTTON_PRESS => {
             let bev = ev as *const XEvent as *const XButtonEvent;
             let (bx, by) = ((*bev).x, (*bev).y);

@@ -766,6 +766,7 @@ fn stats(
         "Uptime      {} s, load {:?}",
         snap.system.uptime_secs, snap.system.load_avg
     );
+    println!("Own cost    {} µs last sampler read", snap.own_tick_us);
     if opts.command.iter().any(|a| a == "--ledger") {
         for line in explain::ledger_lines(&snap.ledger) {
             println!("{line}");

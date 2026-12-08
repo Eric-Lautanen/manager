@@ -759,6 +759,10 @@ unsafe extern "C" fn view_key_up(_: Id, _: Sel, ev: Id) {
     }
 }
 
+unsafe extern "C" fn view_mouse_exited(_: Id, _: Sel, _: Id) {
+    dispatch(Event::MouseLeave);
+}
+
 unsafe extern "C" fn view_mouse_down(_: Id, _: Sel, ev: Id) {
     let m = state();
     let (x, y) = canvas_xy(ev);
@@ -1233,6 +1237,11 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
                 MethodDef {
                     name: "keyUp:",
                     imp: tr!(view_key_up, unsafe extern "C" fn(Id, Sel, Id)),
+                    types: "v@:@",
+                },
+                MethodDef {
+                    name: "mouseExited:",
+                    imp: tr!(view_mouse_exited, unsafe extern "C" fn(Id, Sel, Id)),
                     types: "v@:@",
                 },
                 MethodDef {

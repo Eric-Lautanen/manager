@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — filter, responsiveness and performance
+
+- Filter box moved into the title bar; header/title clicks and Esc clear row selection.
+- Immediate unfreeze on real mouse-leave events.
+- EMA-smoothed CPU display and lazy sort by default to reduce tick jumpiness.
+- Cached per-process details and stripped sampler history; audit log writes are locked.
+
 ## Unreleased — UI redesign
 
 - Switch-only tabs, no summary strip; totals moved into the column headers.

@@ -105,7 +105,18 @@ impl AuditLog {
         result: &str,
         detail: &str,
     ) -> std::io::Result<()> {
-        fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        // A separate advisory lock serialises GUI workers and separate CLI processes. std's
+        // File::lock is stable; advisory locks can be ignored by other software but our own
+        // writers all take it, which is the race we control.
+        let guard = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("audit.lock"))?;
+        guard.lock()?;
         if fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0) >= AUDIT_CAP_BYTES {
             let rotated = self.path.with_extension("1.log");
             let _ = fs::remove_file(&rotated);

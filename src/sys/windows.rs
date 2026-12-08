@@ -3,12 +3,12 @@
 //! optimisation; this module keeps every `unsafe` block local and explained.
 
 use crate::model::{
-    Capability, CoreRecord, CpuKind, MemoryHealth, Metric, ProcessRecord, ProcessState, Snapshot,
-    Unavailable,
+    Capability, CoreRecord, CpuKind, MemoryHealth, Metric, ProcessId, ProcessRecord, ProcessState,
+    Snapshot, Unavailable,
 };
 use crate::sys::{Source, SourceError};
 use crate::time::{Clock, SystemClock};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -118,11 +118,28 @@ const _: () = assert!(std::mem::size_of::<MemoryStatusEx>() == 64);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<ProcessEntry32W>() == 568);
 
-pub struct WindowsSource;
+#[derive(Clone)]
+struct CachedDetails {
+    path: Metric<String>,
+    cmdline: Metric<String>,
+    handles: Metric<u64>,
+    priority: Metric<i32>,
+    mem: Metric<u64>,
+    mem_virtual: Metric<u64>,
+}
+
+pub struct WindowsSource {
+    /// Expensive per-process fields, refreshed on a slow cadence and keyed by full identity.
+    details: HashMap<ProcessId, CachedDetails>,
+    ticks: u64,
+}
 
 impl WindowsSource {
     pub fn new() -> Self {
-        Self
+        Self {
+            details: HashMap::new(),
+            ticks: 0,
+        }
     }
 
     fn last_error() -> u32 {
@@ -242,7 +259,7 @@ impl WindowsSource {
         }
     }
 
-    fn process_record(entry: &ProcessEntry32W) -> ProcessRecord {
+    fn process_record(&mut self, entry: &ProcessEntry32W, refresh_details: bool) -> ProcessRecord {
         let name = Self::name_from_wide(&entry.exe_file);
         let mut rec = ProcessRecord::new(entry.pid, 0, name);
         rec.parent_pid = (entry.parent_pid != 0).then_some(entry.parent_pid);
@@ -267,47 +284,81 @@ impl WindowsSource {
             let mut kernel = FileTime::default();
             let mut user = FileTime::default();
             if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                let mut wide = [0u16; 32768];
-                let mut len = wide.len() as u32;
-                if QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len) != 0 {
-                    rec.path = Metric::Value(Self::name_from_wide(&wide[..len as usize]));
-                }
-                // A fresh handle with VM read rights is opened and closed locally;
-                // failure leaves the metric unavailable.
-                let read_handle = OpenProcess(0x0400 | 0x0010, 0, entry.pid);
-                if !read_handle.is_null() {
-                    if let Some(line) = Self::command_line(read_handle) {
-                        rec.cmdline = Metric::Value(crate::model::sanitize(&line, 4096));
-                    }
-                    CloseHandle(read_handle);
-                }
-                rec.cpu_time = Metric::Value(kernel.seconds() + user.seconds());
                 let creation_unix = creation.seconds() - 11_644_473_600.0;
                 rec.start = (creation_unix * 1000.0) as i64;
+                let key = ProcessId::new(entry.pid, rec.start);
+                if refresh_details || !self.details.contains_key(&key) {
+                    // Expensive reads only on a slow cadence; a cached (pid, start time)
+                    // cannot have changed its image path or command line.
+                    let mut path = Metric::Unavailable(Unavailable::AccessDenied);
+                    let mut wide = [0u16; 32768];
+                    let mut len = wide.len() as u32;
+                    if QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len) != 0 {
+                        path = Metric::Value(Self::name_from_wide(&wide[..len as usize]));
+                    }
+                    let mut cmdline = Metric::Unavailable(Unavailable::AccessDenied);
+                    let read_handle = OpenProcess(0x0400 | 0x0010, 0, entry.pid);
+                    if !read_handle.is_null() {
+                        if let Some(line) = Self::command_line(read_handle) {
+                            cmdline = Metric::Value(crate::model::sanitize(&line, 4096));
+                        }
+                        CloseHandle(read_handle);
+                    }
+                    let mut handles = 0u32;
+                    let handles_metric = if GetProcessHandleCount(handle, &mut handles) != 0 {
+                        Metric::Value(handles as u64)
+                    } else {
+                        Metric::Unavailable(Unavailable::AccessDenied)
+                    };
+                    let class = GetPriorityClass(handle);
+                    let priority = match class {
+                        0 => Metric::Unavailable(Unavailable::AccessDenied),
+                        IDLE_PRIORITY_CLASS => Metric::Value(-2),
+                        BELOW_NORMAL_PRIORITY_CLASS => Metric::Value(-1),
+                        HIGH_PRIORITY_CLASS => Metric::Value(1),
+                        ABOVE_NORMAL_PRIORITY_CLASS => Metric::Value(2),
+                        _ => Metric::Value(0),
+                    };
+                    let mut counters = ProcessMemoryCounters {
+                        size: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                        ..Default::default()
+                    };
+                    let (mem, mem_virtual) =
+                        if GetProcessMemoryInfo(handle, &mut counters, counters.size) != 0 {
+                            (
+                                Metric::Value(counters.working_set_size as u64),
+                                Metric::Value(counters.page_file_usage as u64),
+                            )
+                        } else {
+                            (
+                                Metric::Unavailable(Unavailable::AccessDenied),
+                                Metric::Unavailable(Unavailable::AccessDenied),
+                            )
+                        };
+                    self.details.insert(
+                        key,
+                        CachedDetails {
+                            path,
+                            cmdline,
+                            handles: handles_metric,
+                            priority,
+                            mem,
+                            mem_virtual,
+                        },
+                    );
+                }
+                if let Some(cached) = self.details.get(&key) {
+                    rec.path = cached.path.clone();
+                    rec.cmdline = cached.cmdline.clone();
+                    rec.handles = cached.handles;
+                    rec.priority = cached.priority;
+                    rec.mem = cached.mem;
+                    rec.mem_virtual = cached.mem_virtual;
+                }
+                rec.cpu_time = Metric::Value(kernel.seconds() + user.seconds());
                 rec.age_secs =
                     Metric::Value((SystemClock.now_wall() as f64 - creation_unix).max(0.0));
                 let _ = exit; // exit time is kept for the kill-diagnosis path later
-            }
-            let mut handles = 0u32;
-            if GetProcessHandleCount(handle, &mut handles) != 0 {
-                rec.handles = Metric::Value(handles as u64);
-            }
-            let class = GetPriorityClass(handle);
-            rec.priority = match class {
-                0 => Metric::Unavailable(Unavailable::AccessDenied),
-                IDLE_PRIORITY_CLASS => Metric::Value(-2),
-                BELOW_NORMAL_PRIORITY_CLASS => Metric::Value(-1),
-                HIGH_PRIORITY_CLASS => Metric::Value(1),
-                ABOVE_NORMAL_PRIORITY_CLASS => Metric::Value(2),
-                _ => Metric::Value(0),
-            };
-            let mut counters = ProcessMemoryCounters {
-                size: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-                ..Default::default()
-            };
-            if GetProcessMemoryInfo(handle, &mut counters, counters.size) != 0 {
-                rec.mem = Metric::Value(counters.working_set_size as u64);
-                rec.mem_virtual = Metric::Value(counters.page_file_usage as u64);
             }
             // SAFETY: `handle` came from OpenProcess above and is not used after this call.
             CloseHandle(handle);
@@ -430,6 +481,8 @@ impl Default for WindowsSource {
 
 impl Source for WindowsSource {
     fn sample(&mut self) -> Result<Snapshot, SourceError> {
+        let refresh_details = self.ticks.is_multiple_of(5);
+        self.ticks += 1;
         let clock = SystemClock;
         let mut snap = Snapshot::empty();
         snap.taken_at_wall = clock.now_wall();
@@ -505,7 +558,8 @@ impl Source for WindowsSource {
                 if Process32FirstW(snapshot, &mut entry) != 0 {
                     loop {
                         if entry.pid != 0 {
-                            snap.processes.push(Self::process_record(&entry));
+                            snap.processes
+                                .push(self.process_record(&entry, refresh_details));
                         }
                         entry = std::mem::zeroed::<ProcessEntry32W>();
                         entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
@@ -522,6 +576,10 @@ impl Source for WindowsSource {
                 }
                 CloseHandle(snapshot);
             }
+        }
+        if refresh_details {
+            let seen: HashSet<ProcessId> = snap.processes.iter().map(|p| p.id).collect();
+            self.details.retain(|id, _| seen.contains(id));
         }
         snap.connections = connections();
         snap.system.process_count = Metric::Value(snap.processes.len());

@@ -109,6 +109,8 @@ pub enum Event {
         x: f32,
         y: f32,
     },
+    /// The pointer left the window: clear hover freezes and hover highlights immediately.
+    MouseLeave,
     /// A scroll step in physical px. `precise` separates its two very
     /// different arrivals: **false** is a *discrete* wheel notch or tilt —
     /// coarse by nature, so the app may glide to the new position instead of

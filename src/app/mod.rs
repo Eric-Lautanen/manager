@@ -31,8 +31,7 @@ use std::time::Duration;
 
 const ROW_H: f32 = 28.0;
 const TITLE_H: f32 = 34.0;
-const SEARCH_H: f32 = 30.0;
-const HEADER_Y: f32 = TITLE_H + SEARCH_H; // 64
+const HEADER_Y: f32 = TITLE_H;
 const ROW_Y: f32 = HEADER_Y + 26.0; // 172
 const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
 const FOOTER_H: f32 = 26.0;
@@ -156,6 +155,7 @@ struct RowView<'a> {
     process: &'a ProcessRecord,
     label: String,
     memory: Metric<u64>,
+    cpu: Metric<f32>,
     group: Option<String>,
     is_group: bool,
 }
@@ -339,6 +339,8 @@ pub struct App {
     challenger: Option<(ProcessId, i64)>,
     view_mode: ViewMode,
     expanded: std::collections::HashSet<String>,
+    smooth_cpu: std::collections::HashMap<ProcessId, f32>,
+    smooth_system_cpu: Option<f32>,
     selection: Option<ProcessId>,
     search: String,
     search_focus: bool,
@@ -439,6 +441,8 @@ impl App {
             challenger: None,
             view_mode: ViewMode::Apps,
             expanded: std::collections::HashSet::new(),
+            smooth_cpu: std::collections::HashMap::new(),
+            smooth_system_cpu: None,
             selection: None,
             search: String::new(),
             search_focus: false,
@@ -518,6 +522,12 @@ impl App {
                         process: p,
                         label: p.display_name(),
                         memory: p.mem,
+                        cpu: Metric::Value(
+                            self.smooth_cpu
+                                .get(&p.id)
+                                .copied()
+                                .unwrap_or_else(|| p.cpu_pct.value().unwrap_or(0.0)),
+                        ),
                         group: None,
                         is_group: false,
                     });
@@ -574,6 +584,7 @@ impl App {
                             process: p,
                             label: p.display_name(),
                             memory: p.mem,
+                            cpu: Metric::Value(self.smooth_for(p.id, p.cpu_pct.value())),
                             group: None,
                             is_group: false,
                         });
@@ -587,6 +598,13 @@ impl App {
                         process: group.members[0],
                         label: format!("{arrow} {}{hint}  ×{}", group.name, group.members.len()),
                         memory: Metric::Value(group.memory),
+                        cpu: Metric::Value(
+                            group
+                                .members
+                                .iter()
+                                .map(|p| self.smooth_for(p.id, p.cpu_pct.value()))
+                                .sum(),
+                        ),
                         group: Some(key.clone()),
                         is_group: true,
                     });
@@ -596,6 +614,9 @@ impl App {
                                 process: member,
                                 label: format!("    {}", member.display_name()),
                                 memory: member.mem,
+                                cpu: Metric::Value(
+                                    self.smooth_for(member.id, member.cpu_pct.value()),
+                                ),
                                 group: Some(key.clone()),
                                 is_group: false,
                             });
@@ -608,6 +629,37 @@ impl App {
     }
 
     /// Lazy sort keeps the current leader pinned until a challenger has led for two seconds.
+    /// Exponential display smoothing: 65% of the previous value, 35% of the new sample.
+    /// The file/CLI keep raw values; this only calms the painted number.
+    fn smooth_for(&self, id: ProcessId, raw: Option<f32>) -> f32 {
+        self.smooth_cpu
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| raw.unwrap_or(0.0))
+    }
+
+    fn update_smoothing(&mut self) {
+        const ALPHA: f32 = 0.35;
+        let samples: Vec<(ProcessId, f32)> = self
+            .snapshot
+            .processes
+            .iter()
+            .filter_map(|p| p.cpu_pct.value().map(|v| (p.id, v)))
+            .collect();
+        for (id, value) in samples {
+            let previous = self.smooth_cpu.get(&id).copied().unwrap_or(value);
+            self.smooth_cpu
+                .insert(id, previous * (1.0 - ALPHA) + value * ALPHA);
+        }
+        let ids: std::collections::HashSet<ProcessId> =
+            self.snapshot.processes.iter().map(|p| p.id).collect();
+        self.smooth_cpu.retain(|id, _| ids.contains(id));
+        if let Some(value) = self.snapshot.system.cpu_total.value() {
+            let previous = self.smooth_system_cpu.unwrap_or(value);
+            self.smooth_system_cpu = Some(previous * (1.0 - ALPHA) + value * ALPHA);
+        }
+    }
+
     fn update_leader(&mut self) {
         if self.sort_mode != crate::settings::SortMode::Lazy {
             return;
@@ -684,6 +736,7 @@ impl App {
                 process: node.process,
                 label: format!("{indent}{}", node.process.display_name()),
                 memory: node.process.mem,
+                cpu: Metric::Value(self.smooth_for(node.process.id, node.process.cpu_pct.value())),
                 group: None,
                 is_group: false,
             });
@@ -762,6 +815,7 @@ impl App {
                 changed = true;
             }
         }
+        self.update_smoothing();
         self.update_leader();
         if !self.alert_rules.is_empty() {
             let fired =
@@ -1125,6 +1179,10 @@ impl App {
             Key::Escape => {
                 self.show_help = false;
                 self.show_detail = false;
+                self.show_why = false;
+                self.show_slow = false;
+                self.selection = None;
+                self.menu = None;
             }
             Key::F(1) => self.show_help = !self.show_help,
             Key::F(2) => self.show_about = !self.show_about,
@@ -1164,7 +1222,9 @@ impl App {
             "PID".to_owned(),
             "NAME".to_owned(),
             "STATE".to_owned(),
-            format_cpu(self.snapshot.system.cpu_total),
+            format_cpu(Metric::Value(self.smooth_system_cpu.unwrap_or_else(|| {
+                self.snapshot.system.cpu_total.value().unwrap_or(0.0)
+            }))),
             format_bytes(self.snapshot.system.mem_used),
             "THREADS".to_owned(),
             "CPU TIME".to_owned(),
@@ -1217,7 +1277,7 @@ impl App {
                 p.id.pid.to_string(),
                 truncate(&row.label, 32),
                 p.state.as_str().to_owned(),
-                format_cpu(p.cpu_pct),
+                format_cpu(row.cpu),
                 format_bytes(row.memory),
                 format_metric(p.threads, 0),
                 format_duration(p.cpu_time),
@@ -1307,28 +1367,7 @@ impl App {
         );
     }
 
-    fn paint_search(&self, canvas: &mut Canvas) {
-        let y = (TITLE_H * self.scale).round();
-        let r = Rect::new(0.0, y, self.width, SEARCH_H * self.scale);
-        canvas.fill_rect(r, self.theme.bg);
-        let prompt = if self.search_focus {
-            format!("filter: {}▌", self.search)
-        } else if self.search.is_empty() {
-            "filter ( / )".into()
-        } else {
-            format!("filter: {}", self.search)
-        };
-        canvas.draw_text(
-            &self.fonts,
-            &truncate(&prompt, 80),
-            12.0 * self.scale,
-            y + 22.0 * self.scale,
-            TextSpec {
-                size: 12.0 * self.scale,
-                style: FontStyle::Regular,
-                color: self.theme.fg,
-            },
-        );
+    fn paint_status(&self, canvas: &mut Canvas) {
         let stream = if self.paused {
             "paused"
         } else if self.hover_list {
@@ -1359,7 +1398,10 @@ impl App {
         let status = format!(
             "{stream} · {} processes · CPU {} · {} · {}{sort_order} ({sort_mode}){limited} · F1 help · {} µs/tick",
             self.snapshot.processes.len(),
-            format_cpu(self.snapshot.system.cpu_total),
+            format_cpu(Metric::Value(
+                self.smooth_system_cpu
+                    .unwrap_or_else(|| self.snapshot.system.cpu_total.value().unwrap_or(0.0)),
+            )),
             self.view_mode.name(),
             sort_name,
             self.snapshot.own_tick_us,
@@ -1754,15 +1796,25 @@ impl Handler for App {
                     let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
                     match titlebar::hit_test(&lay, x, y) {
-                        TitleHit::Tab(i) => self.set_tab(Tab::from_index(i)),
+                        TitleHit::Tab(i) => {
+                            self.set_tab(Tab::from_index(i));
+                            self.selection = None;
+                            self.menu = None;
+                        }
+                        TitleHit::Search => self.search_focus = true,
+                        TitleHit::Drag => {
+                            self.selection = None;
+                            self.menu = None;
+                        }
                         TitleHit::Minimize => host.minimize(),
                         TitleHit::Maximize => host.toggle_maximize(),
                         TitleHit::Close => host.quit(),
                         _ => {}
                     }
-                } else if y < HEADER_Y * self.scale {
-                    self.search_focus = true;
                 } else if y < ROW_Y * self.scale {
+                    // A header click also clears any selection made by a previous row click.
+                    self.selection = None;
+                    self.menu = None;
                     // Click-to-sort: the header columns are hit regions, like Task Manager.
                     let mut edge = 12.0 * self.scale;
                     for (column, width) in COLUMN_WIDTHS.iter().enumerate() {
@@ -1894,6 +1946,11 @@ impl Handler for App {
                 self.session.tab = self.tab.index();
                 save_session(&self.session);
             }
+            Event::MouseLeave => {
+                self.hover_list = false;
+                self.hover_row = None;
+                self.mouse_idle_ticks = 0;
+            }
             Event::MouseUp { .. } => self.scroll_drag = false,
             Event::CloseRequested => host.quit(),
             #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -1914,11 +1971,17 @@ impl Handler for App {
             &self.fonts,
             &self.theme,
             &lay,
-            &names,
-            self.tab as usize,
+            &titlebar::TabsSpec {
+                names: &names,
+                active: self.tab as usize,
+            },
             self.hover_title,
+            &titlebar::SearchSpec {
+                text: &self.search,
+                focused: self.search_focus,
+            },
         );
-        self.paint_search(canvas);
+        self.paint_status(canvas);
         match self.tab {
             Tab::Processes => {
                 self.paint_header(canvas);
@@ -1947,10 +2010,10 @@ impl Handler for App {
         use crate::ui::event::CursorShape;
         // The title bar wins first: a text I-beam over the close button is a real bug.
         if y <= TITLE_H * self.scale {
-            return if self.title_hit(x, y) == TitleHit::Drag {
-                CursorShape::Arrow
-            } else {
-                CursorShape::Hand
+            return match self.title_hit(x, y) {
+                TitleHit::Search => CursorShape::IBeam,
+                TitleHit::Drag => CursorShape::Arrow,
+                _ => CursorShape::Hand,
             };
         }
         if y < HEADER_Y * self.scale {
@@ -2428,6 +2491,29 @@ mod tests {
             &mut host,
         );
         assert!(!app.ctrl_held);
+    }
+
+    #[test]
+    fn mouse_leave_clears_hover_immediately() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.on_event(Event::MouseMove { x: 300.0, y: 300.0 }, &mut host);
+        assert!(app.hover_list);
+        app.on_event(Event::MouseLeave, &mut host);
+        assert!(!app.hover_list);
+        assert!(app.hover_row.is_none());
+    }
+
+    #[test]
+    fn cpu_display_is_smoothed_not_jumpy() {
+        let mut app = app();
+        app.snapshot.processes[0].cpu_pct = Metric::Value(100.0);
+        app.update_smoothing();
+        app.snapshot.processes[0].cpu_pct = Metric::Value(0.0);
+        app.update_smoothing();
+        let id = app.snapshot.processes[0].id;
+        let value = app.smooth_for(id, Some(0.0));
+        assert!(value > 30.0 && value < 70.0, "smoothed value {value}");
     }
 
     #[test]

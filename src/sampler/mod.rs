@@ -227,7 +227,13 @@ impl<S: Source, C: Clock> Sampler<S, C> {
             points.drain(..points.len() - HISTORY_POINTS);
         }
         snap.history = points;
-        self.history.push(snap.clone());
+        // The ring only needs the fields used to compute the next delta. Keeping each
+        // snapshot's full nested history made memory grow quadratically.
+        let mut stored = snap.clone();
+        stored.history.clear();
+        stored.connections.clear();
+        stored.lists = crate::model::SystemLists::default();
+        self.history.push(stored);
         self.previous = Some(snap.clone());
     }
 }

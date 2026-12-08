@@ -18,6 +18,8 @@ use crate::{
 pub const HEIGHT: f32 = 34.0;
 /// Width of one window button (minimize / maximize / close), logical px.
 const BTN_W: f32 = 44.0;
+const SEARCH_W: f32 = 180.0;
+const SEARCH_GAP: f32 = 8.0;
 const TAB_H: f32 = 24.0;
 const TAB_MAX_W: f32 = 180.0;
 const TAB_MIN_W: f32 = 56.0;
@@ -40,9 +42,8 @@ pub enum TitleHit {
     Tab(usize),
     TabSave(usize),
     TabClose(usize),
-    /// The + after the last tab: opens the file dialog, exactly what the
-    /// status bar's Open button does.
-    NewTab,
+    /// The filter box on the right side of the bar.
+    Search,
     Minimize,
     Maximize,
     Close,
@@ -56,7 +57,7 @@ pub struct Layout {
     pub saves: Vec<Option<Rect>>,
     pub closes: Vec<Rect>,
     /// The + that opens a file in a new tab.
-    pub plus: Rect,
+    pub search: Rect,
     pub min: Rect,
     pub max: Rect,
     pub close: Rect,
@@ -66,7 +67,16 @@ pub struct Layout {
 pub fn layout(fonts: &FontSystem, names: &[(String, bool)], width: f32, scale: f32) -> Layout {
     let bar_h = HEIGHT * scale;
     let size = 12.0 * scale;
-    let right = width - 3.0 * BTN_W * scale;
+    let min_x = width - 3.0 * BTN_W * scale;
+    let search_w = (SEARCH_W * scale).min((width * 0.30).max(60.0));
+    let search_x = (min_x - SEARCH_GAP * scale - search_w).max(0.0);
+    let search = Rect::new(
+        search_x,
+        ((bar_h - 22.0 * scale) / 2.0).round(),
+        search_w,
+        22.0 * scale,
+    );
+    let right = (search_x - SEARCH_GAP * scale).max(TABS_X * scale);
     let avail = (right - TABS_X * scale).max(0.0);
     let ideal: Vec<f32> = names
         .iter()
@@ -96,13 +106,12 @@ pub fn layout(fonts: &FontSystem, names: &[(String, bool)], width: f32, scale: f
         tabs.push(Rect::new(x, tab_y, w, TAB_H * scale));
         x += w;
     }
-    let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
     Layout {
         bar: Rect::new(0.0, 0.0, width, bar_h),
         tabs,
         saves: Vec::new(),
         closes: Vec::new(),
-        plus: zero,
+        search,
         min: Rect::new(width - 3.0 * BTN_W * scale, 0.0, BTN_W * scale, bar_h),
         max: Rect::new(width - 2.0 * BTN_W * scale, 0.0, BTN_W * scale, bar_h),
         close: Rect::new(width - BTN_W * scale, 0.0, BTN_W * scale, bar_h),
@@ -110,6 +119,10 @@ pub fn layout(fonts: &FontSystem, names: &[(String, bool)], width: f32, scale: f
 }
 
 /// Truncate `text` to `max_w` with an ellipsis.
+fn self_margin(scale: f32) -> f32 {
+    scale
+}
+
 fn ellipsize(fonts: &FontSystem, text: &str, max_w: f32, size: f32) -> String {
     if fonts.measure(FontStyle::Regular, text, size) <= max_w {
         return text.to_string();
@@ -123,15 +136,25 @@ fn ellipsize(fonts: &FontSystem, text: &str, max_w: f32, size: f32) -> String {
     s
 }
 
+pub struct TabsSpec<'a> {
+    pub names: &'a [(String, bool)],
+    pub active: usize,
+}
+
+pub struct SearchSpec<'a> {
+    pub text: &'a str,
+    pub focused: bool,
+}
+
 /// Paint the bar. `hover` drives subtle button/tab highlighting.
 pub fn paint(
     canvas: &mut Canvas,
     fonts: &FontSystem,
     theme: &Theme,
     lay: &Layout,
-    names: &[(String, bool)],
-    active: usize,
+    tabs: &TabsSpec<'_>,
     hover: Option<TitleHit>,
+    search: &SearchSpec<'_>,
 ) {
     let scale = lay.bar.h / HEIGHT;
     let size = 12.0 * scale;
@@ -151,9 +174,9 @@ pub fn paint(
     // A bar too narrow for every tab's floor truncates the layout (see
     // `layout`), so paint only the tabs it emitted — a narrowed window must
     // hide the overflow, not panic over a rect that was never built.
-    for (i, (name, _)) in names.iter().enumerate().take(lay.tabs.len()) {
+    for (i, (name, _)) in tabs.names.iter().enumerate().take(lay.tabs.len()) {
         let r = lay.tabs[i];
-        let is_active = i == active;
+        let is_active = i == tabs.active;
         let hovered = matches!(hover, Some(TitleHit::Tab(j)) if j == i);
         if is_active {
             canvas.fill_rounded_rect(r, 6.0 * scale, theme.bg);
@@ -191,6 +214,49 @@ pub fn paint(
             },
         );
     }
+
+    // The filter lives in the title bar, close to the window buttons.
+    let search_hover = hover == Some(TitleHit::Search);
+    canvas.fill_rounded_rect(
+        lay.search,
+        6.0 * scale,
+        if search_hover {
+            theme.code_bg
+        } else {
+            theme.bg
+        },
+    );
+    canvas.fill_rect(
+        Rect::new(
+            lay.search.x,
+            lay.search.bottom() - scale.max(1.0),
+            lay.search.w,
+            scale.max(1.0),
+        ),
+        theme.rule,
+    );
+    let shown = if search.text.is_empty() {
+        "filter  /".to_owned()
+    } else if search.focused {
+        format!("{}▌", search.text)
+    } else {
+        search.text.to_owned()
+    };
+    canvas.draw_text(
+        fonts,
+        &ellipsize(fonts, &shown, lay.search.w - 16.0 * scale, size),
+        lay.search.x + 8.0 * self_margin(scale),
+        (lay.search.y + (lay.search.h - m.height()) / 2.0 + m.ascent).round(),
+        TextSpec {
+            size,
+            style: FontStyle::Regular,
+            color: if search.text.is_empty() {
+                theme.muted
+            } else {
+                theme.fg
+            },
+        },
+    );
 
     // Window buttons: shapes drawn with rects (font-independent), × as a glyph.
     let hover_fill = Color::rgba(theme.fg.r, theme.fg.g, theme.fg.b, 26);
@@ -268,6 +334,9 @@ pub fn hit_test(lay: &Layout, x: f32, y: f32) -> TitleHit {
         return TitleHit::Minimize;
     }
     // Tabs are switch-only: no close buttons and no new-tab plus.
+    if lay.search.contains(p) {
+        return TitleHit::Search;
+    }
     for (i, r) in lay.tabs.iter().enumerate().rev() {
         if r.contains(p) {
             return TitleHit::Tab(i);
@@ -303,7 +372,7 @@ mod tests {
             // The tab row has no close or new-tab affordances.
             assert!(lay.closes.is_empty());
             assert!(lay.saves.is_empty());
-            assert_eq!(lay.plus.w, 0.0);
+            assert!(lay.search.w > 0.0);
         }
     }
 

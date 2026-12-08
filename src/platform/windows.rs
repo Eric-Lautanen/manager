@@ -290,6 +290,7 @@ mod ffi {
     pub const WM_CHAR: u32 = 0x0102;
     pub const WM_SYSKEYDOWN: u32 = 0x0104;
     pub const WM_SETCURSOR: u32 = 0x0020;
+    pub const WM_MOUSELEAVE: u32 = 0x02A3;
     pub const WM_MOUSEMOVE: u32 = 0x0200;
     pub const WM_LBUTTONDOWN: u32 = 0x0201;
     pub const WM_LBUTTONUP: u32 = 0x0202;
@@ -299,6 +300,20 @@ mod ffi {
     pub const WM_MBUTTONUP: u32 = 0x0208;
     pub const WM_MOUSEWHEEL: u32 = 0x020A;
     pub const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+    #[repr(C)]
+    pub struct TrackMouseEventStruct {
+        pub cb_size: u32,
+        pub flags: u32,
+        pub hwnd_track: Hwnd,
+        pub hover_time: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn TrackMouseEvent(event: *mut TrackMouseEventStruct) -> i32;
+    }
+    pub const TME_LEAVE: u32 = 0x0000_0002;
     /// Capture changed hands, so the button-up now belongs to whoever holds it;
     /// `end_gesture` is the reconciliation point for this and `WM_KILLFOCUS`.
     pub const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -1051,6 +1066,8 @@ struct State {
     /// Last client-space pointer position, so a synthesized release lands
     /// where the pointer was last seen rather than at the origin.
     last_mouse: (f32, f32),
+    /// Whether WM_MOUSELEAVE tracking is armed for this window.
+    mouse_tracking: bool,
     /// OS dark preference as last seen; WM_SETTINGCHANGE compares against it.
     handler_dark: bool,
 }
@@ -2235,7 +2252,24 @@ unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) 
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             st.last_mouse = (x, y);
+            if !st.mouse_tracking {
+                let mut track = TrackMouseEventStruct {
+                    cb_size: std::mem::size_of::<TrackMouseEventStruct>() as u32,
+                    flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    hover_time: 0,
+                };
+                // SAFETY: the struct is local, sized as Win32 requires and carries a valid hwnd.
+                if unsafe { TrackMouseEvent(&mut track) } != 0 {
+                    st.mouse_tracking = true;
+                }
+            }
             dispatch(st, hwnd, Event::MouseMove { x, y });
+            0
+        }
+        WM_MOUSELEAVE => {
+            st.mouse_tracking = false;
+            dispatch(st, hwnd, Event::MouseLeave);
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
@@ -2547,6 +2581,7 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
             touch_history: Vec::new(),
             left_down: false,
             last_mouse: (0.0, 0.0),
+            mouse_tracking: false,
             handler_dark: system_prefers_dark(),
         }));
 
@@ -2789,7 +2824,7 @@ mod tests {
         // band tests first.
         assert_eq!(nc_code(TitleHit::Minimize), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Close), Some(HTCLIENT));
-        assert_eq!(nc_code(TitleHit::NewTab), Some(HTCLIENT));
+        assert_eq!(nc_code(TitleHit::Search), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Tab(0)), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::TabClose(0)), Some(HTCLIENT));
         assert_eq!(nc_code(TitleHit::Drag), None);
@@ -2835,6 +2870,7 @@ mod tests {
             touch_history: Vec::new(),
             left_down: false,
             last_mouse: (0.0, 0.0),
+            mouse_tracking: false,
             handler_dark: false,
         };
         (st, rec)

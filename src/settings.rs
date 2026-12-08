@@ -48,7 +48,8 @@ impl Default for Settings {
             start_minimized: false,
             refresh_ms: 500,
             cpu_convention: CpuConvention::Machine,
-            sort_mode: SortMode::Responsive,
+            // Lazy is the calm default: a momentary leader does not reshuffle the table.
+            sort_mode: SortMode::Lazy,
             only_my_processes: false,
             hide_system: false,
             theme: ThemeChoice::Auto,

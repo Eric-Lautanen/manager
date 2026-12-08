@@ -74,6 +74,13 @@ One word plus its source, because the three OSes measure different things:
 Show the underlying numbers on hover and name the source in the tooltip. "Used memory" alone is
 not a health signal; the sum of process memory is not expected to equal system in-use memory.
 
+## Display smoothing
+
+The GUI applies an exponential moving average to CPU percentages for display: 65% of the previous
+painted value plus 35% of the newest sample. This keeps numbers and sort order from jumping every
+tick. The CLI, snapshots and exports always report the raw sampler values, and the status line
+labels the smoothed figure as `CPU`. Set `cpu_pct` raw in `manager stats` for the unsmoothed value.
+
 ## Lifecycle and trust notes
 
 - Processes that start and exit between ticks are invisible to sampling. A churn counter (Linux
