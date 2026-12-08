@@ -794,6 +794,7 @@ impl App {
     }
 
     fn on_tick(&mut self, host: &mut dyn Host) {
+        let mut changed = false;
         self.mouse_idle_ticks += 1;
         // No MouseMove arrives once the pointer leaves the window; clear the hover freeze
         // after a few heartbeats so live updates resume.
@@ -802,8 +803,8 @@ impl App {
         self.scroll.viewport_height =
             (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
         if self.scroll.step(40.0) {
-            // The glide is moving the view; the redraw at the end of this tick covers it.
-            self.hover_list = false;
+            // A glide/coast moved the view: a redraw is needed on this tick.
+            changed = true;
         }
         if self.mouse_idle_ticks > 8 && self.hover_list {
             self.hover_list = false;
@@ -828,7 +829,6 @@ impl App {
         if let Some(snap) = latest {
             self.pending_snapshot = Some(snap);
         }
-        let mut changed = false;
         if !self.paused && !self.hover_list && !self.ctrl_held && self.menu.is_none() {
             if let Some(snap) = self.pending_snapshot.take() {
                 self.snapshot = snap;
@@ -2174,23 +2174,23 @@ impl Handler for App {
                     self.scroll.coast = 0.0;
                     self.scroll.offset = wanted;
                     self.scroll.target = wanted;
-                    return;
-                }
-                self.hover_list = y > HEADER_Y * self.scale;
-                let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
-                let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
-                self.hover_row =
-                    if y >= ROW_Y * self.scale && y < self.height - FOOTER_H * self.scale {
-                        self.rows().get(first + row).map(|r| r.process.id)
-                    } else {
-                        None
-                    };
-                if y <= titlebar::HEIGHT * self.scale {
-                    let names = tab_names();
-                    let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
-                    self.hover_title = Some(titlebar::hit_test(&lay, x, y));
                 } else {
-                    self.hover_title = None;
+                    self.hover_list = y > HEADER_Y * self.scale;
+                    let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
+                    let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
+                    self.hover_row =
+                        if y >= ROW_Y * self.scale && y < self.height - FOOTER_H * self.scale {
+                            self.rows().get(first + row).map(|r| r.process.id)
+                        } else {
+                            None
+                        };
+                    if y <= titlebar::HEIGHT * self.scale {
+                        let names = tab_names();
+                        let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
+                        self.hover_title = Some(titlebar::hit_test(&lay, x, y));
+                    } else {
+                        self.hover_title = None;
+                    }
                 }
             }
             Event::Scroll { dy, precise, .. } => {
@@ -2867,6 +2867,27 @@ mod tests {
         for (r, _) in app.footer_rects() {
             assert!(r.right() <= app.width + 0.5);
         }
+    }
+
+    #[test]
+    fn wheel_scroll_moves_a_large_list() {
+        let snapshot = make_source("fake:big").unwrap().sample().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(snapshot, Vec::new(), rx, "fake:big".into());
+        app.view_mode = ViewMode::Flat;
+        let mut host = NullHost::default();
+        app.on_event(
+            Event::Scroll {
+                dx: 0.0,
+                dy: 60.0,
+                precise: false,
+            },
+            &mut host,
+        );
+        assert!(app.scroll.target > 0.0);
+        app.on_tick(&mut host);
+        assert!(app.scroll.offset > 0.0);
+        drop(tx);
     }
 
     #[test]

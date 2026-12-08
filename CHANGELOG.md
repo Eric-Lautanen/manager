@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — scrolling
+
+- Wheel glides and scrollbar-thumb drags now repaint every frame; verified with a real wheel
+  event and a 5,000-process unit test.
+
 ## Unreleased — title bar click
 
 - Forward non-client title-bar presses so clicking the drag strip clears the row highlight.

@@ -219,6 +219,18 @@ commandments: when we deviate, we say why here.
   `DefWindowProc` perform the native drag. Verified with a real window capture: selecting a row
   then clicking the strip clears both highlight and menu.
 
+## 2026-12-08 — scroll fixes
+
+- Wheel glides never repainted: `ScrollState::step` moved the offset on the heartbeat but the
+  tick did not request a redraw, so the list appeared frozen until an unrelated repaint. The
+  scroll step now marks the frame dirty.
+- Dragging the scrollbar thumb returned from `on_event` before the redraw request, so thumb
+  drags did not repaint either. The drag path is now an `if/else` branch that still reaches the
+  redraw.
+- Verified with a real synthetic wheel event against the window (`before/after` captures show
+  the row offset advancing) and a unit test that a wheel on the 5,000-process fake source
+  moves `ScrollState::target` and then `offset`.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

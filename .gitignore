@@ -1,4 +1,6 @@
 /target/
+/target2/
+/target3/
 /tmp/
 *.log
 .DS_Store
