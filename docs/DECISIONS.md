@@ -211,6 +211,14 @@ commandments: when we deviate, we say why here.
   sampler ring reduced to scalar samples; glyph cache bounded and trimmed. Idle working set
   dropped from ~55 MB to ~21 MB.
 
+## 2026-12-08 — title bar click fix
+
+- The empty title-bar strip maps to `HTCAPTION` on Windows, so its press arrives as
+  `WM_NCLBUTTONDOWN`, not `WM_LBUTTONDOWN`; the app never received the clear-selection click.
+  The Win32 backend now forwards that non-client press as a client `MouseDown` and still lets
+  `DefWindowProc` perform the native drag. Verified with a real window capture: selecting a row
+  then clicking the strip clears both highlight and menu.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

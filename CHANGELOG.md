@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — title bar click
+
+- Forward non-client title-bar presses so clicking the drag strip clears the row highlight.
+
 ## Unreleased — footer, audit and memory
 
 - Persistent footer controls (help, about, theme, settings) with a settings popover.

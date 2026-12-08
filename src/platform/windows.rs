@@ -1910,6 +1910,25 @@ unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) 
                 );
                 return 0;
             }
+            if loword(wp as isize) == HTCAPTION as i32 {
+                // The empty title-bar strip is HTCAPTION, so its press arrives as
+                // WM_NCLBUTTONDOWN. Forward it as a client MouseDown so the app can clear
+                // a highlighted row; DefWindowProc still performs the native drag below.
+                let mut pt = Point {
+                    x: loword(lp),
+                    y: hiword(lp),
+                };
+                screen_to_client(hwnd, &mut pt);
+                dispatch(
+                    st,
+                    hwnd,
+                    Event::MouseDown {
+                        x: pt.x as f32,
+                        y: pt.y as f32,
+                        button: MouseButton::Left,
+                    },
+                );
+            }
             def_window_proc_w(hwnd, msg, wp, lp)
         }
         WM_NCMOUSEMOVE => {
