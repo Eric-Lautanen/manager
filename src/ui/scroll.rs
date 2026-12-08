@@ -94,6 +94,16 @@ impl ScrollState {
         (self.content_height - self.viewport_height).max(0.0)
     }
 
+    /// Re-clamp `offset`/`target` after `content_height` or `viewport_height`
+    /// changes. Without this a shrinking list (filter, group collapse, exited
+    /// process, tab switch) leaves a stale out-of-range offset that the glide
+    /// branch of `step` happily animates toward, blanking the list.
+    pub fn reconcile(&mut self) {
+        let max = self.max();
+        self.offset = self.offset.min(max);
+        self.target = self.target.min(max);
+    }
+
     /// Move *immediately*: direct manipulation — a finger on the glass, a
     /// scrollbar thumb, a caret being followed, drag auto-scroll — has to track
     /// the input exactly. Putting a glide in the way of a finger would read as
@@ -593,5 +603,18 @@ mod tests {
             slow.offset,
             fast.offset
         );
+    }
+
+    #[test]
+    fn shrinking_content_reclamps_offset_and_target() {
+        // A filter, a group collapse or an exited process can shrink the list
+        // mid-scroll. Without reconcile() the stale out-of-range target blanks
+        // the list (the process-tab scroll bug).
+        let mut state = scroller(5_000.0);
+        assert_eq!(state.offset, 5_000.0);
+        state.content_height = 1_000.0;
+        state.reconcile();
+        assert_eq!(state.offset, 200.0);
+        assert_eq!(state.target, 200.0);
     }
 }

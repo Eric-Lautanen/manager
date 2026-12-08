@@ -89,6 +89,39 @@ impl Canvas {
         };
     }
 
+    /// Nearest-neighbour blit of an RGBA bitmap. `pixels` are packed
+    /// `0xAARRGGBB`, top-down, `src_w * src_h` long; fully transparent pixels
+    /// are skipped. Used for real Windows program icons in the process list.
+    pub fn blit_rgba(&mut self, dst: Rect, src_w: usize, src_h: usize, pixels: &[u32]) {
+        if src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h {
+            return;
+        }
+        let x0 = dst.x.round() as i32;
+        let y0 = dst.y.round() as i32;
+        let dw = dst.w.round().max(1.0) as i32;
+        let dh = dst.h.round().max(1.0) as i32;
+        for py in 0..dh {
+            let sy = ((py as f32 / dh as f32) * src_h as f32) as usize;
+            let sy = sy.min(src_h - 1);
+            for px in 0..dw {
+                let sx = ((px as f32 / dw as f32) * src_w as f32) as usize;
+                let sx = sx.min(src_w - 1);
+                let packed = pixels[sy * src_w + sx];
+                let a = (packed >> 24) as u8;
+                if a == 0 {
+                    continue;
+                }
+                let color = Color {
+                    r: (packed >> 16) as u8,
+                    g: (packed >> 8) as u8,
+                    b: packed as u8,
+                    a,
+                };
+                self.put(x0 + px, y0 + py, color, 255);
+            }
+        }
+    }
+
     /// A straight antialiased segment from (x0,y0) to (x1,y1) with round
     /// quality: drawn as a thick line by walking the longer axis one pixel at
     /// a time and stamping a disc of the given thickness (faded by coverage

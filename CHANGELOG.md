@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased — scrolling, real icons, ownership and system tabs
+
+- Fixed process-tab scrolling: `paint_rows` used absolute document Y, so wheel input pushed rows
+  off the bottom and blanked the list. Rows now paint in viewport space, the scroll offset is
+  re-clamped when the list shrinks, and one shared `ScrollState` is sized per active tab.
+- Every list tab (Connections, Users, Startup, Services) now scrolls with its own row geometry
+  and a scrollbar; Connections no longer caps at the visible rows.
+- Real Windows program icons via `ExtractIconExW`/`GetDIBits`, cached by image path; colour-emoji
+  or letter badges for processes whose icon is unavailable. Headless renders use the deterministic
+  letter badge so golden images stay OS-independent.
+- Windows now resolves each process's account and elevation from its token, so "Only my
+  processes", the Users tab and the admin shield badge work. `hide_system` uses a real
+  classification (owner, path, critical flags, known hosts) instead of the kill-safety denylist.
+- Settings toggles now mirror into the persisted settings (and palette toggles persist too).
+- Services/Startup data is carried on every sampler tick instead of appearing on 1 of 20;
+  Startup also reads HKCU/HKLM Run keys and both Startup folders.
+- Hover tooltips (title bar + column headers) with a thin theme-coloured border; a shield emoji
+  for the admin button and a shield corner badge for elevated processes.
+- Footer buttons restyled with themed borders; removed the "F1 help" status text; column headers
+  now use a hand cursor; exited ghost rows are hidden while filtering.
+- 11 new regression tests (scroll clamp/reconcile, per-tab geometry, filters, classifier,
+  sampler lists, tooltip/cursor behaviour).
+
 ## Unreleased — dashboard, polished popups and elevation shield
 
 - New `ui::panel` widget module: shared panel headers, section captions, key badges, toggle

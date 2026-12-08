@@ -149,6 +149,8 @@ pub struct TabsSpec<'a> {
 pub struct SearchSpec<'a> {
     pub text: &'a str,
     pub focused: bool,
+    /// Headless renders must not consult OS emoji fonts (golden determinism).
+    pub headless: bool,
 }
 
 /// Paint the bar. `hover` drives subtle button/tab highlighting.
@@ -310,30 +312,46 @@ pub fn paint(
         theme.fg
     };
     paint_x(canvas, lay.close, 10.0 * scale, t, close_color);
-    // shield: bars tapering to a point — the UAC silhouette, drawn from rects
-    // like the other chrome so it stays font-independent.
+    // Admin button. Colour emoji come from the OS font on Windows; headless
+    // renders and other OSes use the deterministic bar-drawn shield so golden
+    // images never depend on which fonts the machine has installed.
     let shield_color = if hover == Some(TitleHit::Shield) {
         theme.accent
     } else {
         theme.fg
     };
-    let sx = lay.shield.x + lay.shield.w / 2.0;
-    // Contiguous bars: straight shoulders for the upper half, then a solid
-    // taper to the point — a filled UAC shield, not a striped funnel.
-    for i in 0..8 {
-        let w = if i < 4 {
-            12.0 * scale
-        } else {
-            (12.0 - (i - 3) as f32 * 3.0).max(1.0) * scale
-        };
-        canvas.fill_rect(
-            Rect::new(
-                sx - w / 2.0,
-                cy - 8.0 * scale + i as f32 * 2.0 * scale,
-                w,
-                2.0 * scale,
-            ),
-            shield_color,
+    if search.headless || !cfg!(target_os = "windows") {
+        let sx = lay.shield.x + lay.shield.w / 2.0;
+        for i in 0..8 {
+            let w = if i < 4 {
+                12.0 * scale
+            } else {
+                (12.0 - (i - 3) as f32 * 3.0).max(1.0) * scale
+            };
+            canvas.fill_rect(
+                Rect::new(
+                    sx - w / 2.0,
+                    cy - 8.0 * scale + i as f32 * 2.0 * scale,
+                    w,
+                    2.0 * scale,
+                ),
+                shield_color,
+            );
+        }
+    } else {
+        let glyph = "🛡️";
+        let size = 15.0 * scale;
+        let width = fonts.measure(FontStyle::Regular, glyph, size);
+        canvas.draw_text(
+            fonts,
+            glyph,
+            lay.shield.x + (lay.shield.w - width) / 2.0,
+            cy + 6.0 * scale,
+            TextSpec {
+                size,
+                style: FontStyle::Regular,
+                color: shield_color,
+            },
         );
     }
     canvas.set_clip(None);

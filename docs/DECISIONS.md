@@ -305,6 +305,58 @@ commandments: when we deviate, we say why here.
   `session.txt` or `audit.log`. The theme cycle test starts from an explicit dark theme rather
   than the ambient OS preference.
 
+## 2026-12-08 — scroll correctness, real icons and system data
+
+- **Scroll root cause:** `paint_rows` positioned rows at `ROW_Y + (first + i) * ROW_H` (absolute
+  document Y) with no canvas translation, so as `first` grew the rows were pushed below the
+  footer and the list went blank after ~3 wheel notches. Fixed to
+  `top + (first + i) * row_h - scroll.offset`, with the row loop clipped to the list area.
+  `ScrollState::reconcile()` re-clamps `offset`/`target` whenever `content_height` shrinks
+  (filter, group collapse, exited process), which was the other half of the "odd" behaviour.
+- **One scroll state per tab:** `list_geometry()` returns `(first-row y, row height, row count)`
+  for the active tab. `set_tab` resets the offset; `on_tick`/`Event::Scroll`/pan/thumb drag all
+  call `sync_scroll_metrics()`. Connections, Users, Startup and Services now draw a scrollbar and
+  paint rows in viewport space, so all entries are reachable. The extra `dy * 3` wheel multiplier
+  was removed — one notch is already three lines from the platform.
+- **Real program icons (Windows):** `platform::process_icon` uses `ExtractIconExW` (small icon),
+  `GetIconInfo`, `GetObjectW` and `GetDIBits` into a bounded 64x64 RGBA buffer, then
+  `Canvas::blit_rgba` scales it into the NAME column. Cached by image path in an `App` `RefCell`
+  (only visible rows are resolved). Icons without an alpha channel, protected processes whose
+  path is unavailable, and non-Windows builds fall back to a rounded badge with a category
+  colour emoji (or a letter initial).
+- **Emoji determinism:** the bundled Liberation fonts contain no emoji; colour emoji arrive only
+  through the editor's OS fallback chain (`seguiemj.ttf` COLR v1 on Windows, monochrome or
+  missing elsewhere). `--render` sets `app.headless = true`, which forces letter badges and the
+  bar-drawn title-bar shield, so golden renders never consult OS fonts. This is why the GUI can
+  use 🛡️/🌐/📦 while CI goldens stay byte-identical on all three OSes.
+- **Ownership/elevation:** `WindowsSource` now resolves the token user via
+  `GetTokenInformation(TokenUser)` + `LookupAccountSidW` and the elevation flag via
+  `TokenElevation`, cached in `CachedDetails` like path/cmdline. `Capability::Owner` is no longer
+  advertised-but-empty. "Only my processes" compares against **our own process's account** in
+  the snapshot rather than `%USERNAME%`, which need not match the resolved SID name.
+- **Hide system:** new `query::is_system_process` classifies by owner (SYSTEM / LOCAL SERVICE /
+  NETWORK SERVICE), `%SystemRoot%` paths, OS critical/protected flags and a list of known
+  background hosts. `act::is_protected` remains a separate kill-safety denylist — it was never a
+  classifier. Group members are also re-filtered in Apps mode so excluded processes cannot
+  reappear inside an expanded group.
+- **Settings persistence:** `persist_settings()` mirrors `only_my_processes`, `hide_system` and
+  `sort_mode` into `self.settings` before saving (the GUI only toggled the direct fields), and
+  the palette toggles now persist. `App::new` uses a default session under `cfg(test)` so a
+  saved session from another test cannot change the starting tab.
+- **Services/Startup:** the sampler now keeps `lists` on the struct and attaches them to **every**
+  snapshot (previously only tick 0 and every 20th, with `previous.lists` never carried forward).
+  `system_lists` reads HKCU/HKLM `Run` keys via `reg query` in addition to both Startup folders.
+  Both tabs are scrollable tables rather than unbounded text dumps that painted over the footer.
+- **Verification notes (new feedback):** no footer-button tooltips (labels already say what they
+  do); tooltips use a thin theme border instead of an accent top strip; the whole column-header
+  band uses a hand cursor; exited ghost rows are hidden while a filter is active; the shield emoji
+  is the admin button and a corner badge on elevated processes only (the generic "manager"
+  category moved to 📊); footer buttons gained themed borders and the status line lost "F1 help".
+- **Unverified:** the UAC relaunch path is still unit-tested only (not clicked in a live GUI run),
+  and colour emoji are Windows-only — macOS/Linux keep the deterministic badge. Windows icon
+  extraction was verified visually on this machine; CBDT/COLR-v0 icon fonts and macOS/Linux
+  per-process icons remain out of scope.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

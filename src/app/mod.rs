@@ -38,6 +38,11 @@ const ROW_Y: f32 = HEADER_Y + 26.0; // 172
 const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
 const FOOTER_H: f32 = 26.0;
 const MIN_WIDTH: f32 = 640.0;
+/// Shared geometry for Connections / Users / Startup / Services list tabs.
+const LIST_TOP: f32 = TITLE_H + 12.0;
+const LIST_HEADER_Y: f32 = LIST_TOP + 34.0;
+const LIST_ROW_Y: f32 = LIST_HEADER_Y + 12.0;
+const LIST_ROW_H: f32 = 22.0;
 
 fn key_label(key: Key, mods: Modifiers) -> String {
     let base = match key {
@@ -336,6 +341,7 @@ fn session_path() -> PathBuf {
     io::config_dir(None).join("session.txt")
 }
 
+#[cfg(not(test))]
 fn load_session() -> Session {
     let Ok(text) = fs::read_to_string(session_path()) else {
         return Session::default();
@@ -430,6 +436,18 @@ pub struct App {
     hover_confirm: Option<usize>,
     /// Short-lived message (text, heartbeats left) shown as a toast.
     notice: Option<(String, u32)>,
+    /// Headless renders must not consult OS emoji fonts (golden determinism).
+    headless: bool,
+    /// Real Windows program icons, keyed by image path. `None` means "looked
+    /// up, no icon" so a missing icon is not re-queried every frame.
+    icon_cache:
+        std::cell::RefCell<std::collections::HashMap<String, Option<crate::platform::IconBitmap>>>,
+    mouse_x: f32,
+    mouse_y: f32,
+    /// Hover tooltip target, delay in heartbeats, and the visible text.
+    tip_target: Option<String>,
+    tip_delay: u32,
+    tip_text: Option<String>,
     settings: crate::settings::Settings,
     palette_open: bool,
     palette_query: String,
@@ -475,6 +493,11 @@ impl App {
             .ok()
             .and_then(|text| crate::alert::parse(&text).ok())
             .unwrap_or_default();
+        // Unit tests share one private config dir; a saved session from another
+        // test must not change which tab a freshly constructed App starts on.
+        #[cfg(test)]
+        let session = Session::default();
+        #[cfg(not(test))]
         let session = load_session();
         let tab = Tab::from_index(session.tab);
         let sort = match session.sort {
@@ -542,6 +565,13 @@ impl App {
             hover_close: false,
             hover_confirm: None,
             notice: None,
+            headless: false,
+            icon_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+            tip_target: None,
+            tip_delay: 0,
+            tip_text: None,
             settings: settings.clone(),
             palette_open: false,
             palette_query: String::new(),
@@ -567,11 +597,22 @@ impl App {
     }
 
     fn rows(&self) -> Vec<RowView<'_>> {
-        let me = crate::settings::current_user();
+        // Compare against OUR OWN process's account, not an env var: Windows
+        // resolves token SIDs to account names, which need not match `%USERNAME%`.
+        let me = self
+            .snapshot
+            .processes
+            .iter()
+            .find(|p| p.id.pid == std::process::id())
+            .and_then(|p| match &p.user {
+                Metric::Value(user) => Some(user.clone()),
+                Metric::Unavailable(_) => None,
+            })
+            .unwrap_or_else(crate::settings::current_user);
         let filtered: Vec<_> = query::filter(&self.snapshot, &self.search)
             .into_iter()
             .filter(|p| {
-                if self.hide_system && crate::act::is_protected(p) {
+                if self.hide_system && query::is_system_process(p) {
                     return false;
                 }
                 if self.only_my_processes {
@@ -618,9 +659,19 @@ impl App {
                 }
             }
             ViewMode::Apps => {
+                // Group totals and expanded children must respect the active
+                // filter too — otherwise "only my processes"/"hide system"
+                // silently re-add excluded processes inside an open group.
                 let mut groups: Vec<_> = query::app_groups(&self.snapshot)
                     .into_iter()
-                    .filter(|g| g.members.iter().any(|p| ids.contains(&p.id)))
+                    .filter_map(|mut group| {
+                        group.members.retain(|p| ids.contains(&p.id));
+                        if group.members.is_empty() {
+                            return None;
+                        }
+                        group.memory = group.members.iter().filter_map(|p| p.mem.value()).sum();
+                        Some(group)
+                    })
                     .collect();
                 let down = !self.sort_ascending;
                 groups.sort_by(|a, b| match self.sort {
@@ -836,12 +887,10 @@ impl App {
             .unwrap_or(0);
         let next = (current as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize;
         let next_id = rows[next].process.id;
-        let count = rows.len();
         drop(rows);
         self.selection = Some(next_id);
-        let view_h = (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
-        self.scroll.content_height = count as f32 * ROW_H * self.scale;
-        self.scroll.viewport_height = view_h;
+        self.sync_scroll_metrics();
+        let view_h = self.scroll.viewport_height;
         let row_y = next as f32 * ROW_H * self.scale;
         if row_y < self.scroll.offset {
             self.scroll.scroll_by(row_y - self.scroll.offset);
@@ -855,6 +904,67 @@ impl App {
         self.selection.and_then(|id| self.snapshot.find(&id))
     }
 
+    /// (y of the first row, row height, number of rows) for the active tab.
+    /// One ScrollState serves whichever list is on screen; set_tab resets it.
+    fn list_geometry(&self) -> (f32, f32, usize) {
+        let s = self.scale;
+        match self.tab {
+            Tab::Processes => (ROW_Y * s, ROW_H * s, self.rows().len()),
+            Tab::Connections => (
+                LIST_ROW_Y * s,
+                LIST_ROW_H * s,
+                self.snapshot.connections.len(),
+            ),
+            Tab::Users => (
+                LIST_ROW_Y * s,
+                LIST_ROW_H * s,
+                crate::query::users(&self.snapshot).len(),
+            ),
+            Tab::Startup => (
+                LIST_ROW_Y * s,
+                LIST_ROW_H * s,
+                self.snapshot.lists.startup.len(),
+            ),
+            Tab::Services => (
+                LIST_ROW_Y * s,
+                LIST_ROW_H * s,
+                self.snapshot.lists.services.len(),
+            ),
+            Tab::Performance => (LIST_ROW_Y * s, LIST_ROW_H * s, 0),
+        }
+    }
+
+    fn sync_scroll_metrics(&mut self) {
+        let (top, row_h, len) = self.list_geometry();
+        self.scroll.content_height = len as f32 * row_h;
+        self.scroll.viewport_height = (self.height - FOOTER_H * self.scale - top).max(80.0);
+        self.scroll.reconcile();
+    }
+
+    fn scrollbar_thumb(&self, top: f32) -> (f32, f32) {
+        let s = self.scale;
+        let track_h = (self.height - FOOTER_H * s - top).max(0.0);
+        let viewport = self.scroll.viewport_height.max(1.0);
+        let content = self.scroll.content_height.max(viewport);
+        let thumb_h = (track_h * viewport / content).max(18.0 * s).min(track_h);
+        let span = (content - viewport).max(1.0);
+        let thumb_y = top + (self.scroll.offset / span) * (track_h - thumb_h).max(0.0);
+        (thumb_y, thumb_h)
+    }
+
+    fn paint_scrollbar(&self, canvas: &mut Canvas, top: f32) {
+        let s = self.scale;
+        let track_x = self.width - 7.0 * s;
+        let track_h = (self.height - FOOTER_H * s - top).max(0.0);
+        canvas.fill_rect(Rect::new(track_x, top, 4.0 * s, track_h), self.theme.rule);
+        let (thumb_y, thumb_h) = self.scrollbar_thumb(top);
+        let accent = self.theme.accent;
+        canvas.fill_rect(
+            Rect::new(track_x, thumb_y, 4.0 * s, thumb_h),
+            Color::rgba(accent.r, accent.g, accent.b, 150),
+        );
+    }
+
     fn on_tick(&mut self, host: &mut dyn Host) {
         let mut changed = false;
         if let Some((text, ticks)) = self.notice.take() {
@@ -864,13 +974,17 @@ impl App {
             }
             changed = true;
         }
+        if self.tip_delay > 0 {
+            self.tip_delay -= 1;
+            if self.tip_delay == 0 {
+                self.tip_text = self.tip_target.clone();
+                changed = true;
+            }
+        }
         self.mouse_idle_ticks += 1;
         // No MouseMove arrives once the pointer leaves the window; clear the hover freeze
         // after a few heartbeats so live updates resume.
-        let content = self.rows().len() as f32 * ROW_H * self.scale;
-        self.scroll.content_height = content;
-        self.scroll.viewport_height =
-            (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
+        self.sync_scroll_metrics();
         if self.scroll.step(40.0) {
             // A glide/coast moved the view: a redraw is needed on this tick.
             changed = true;
@@ -997,8 +1111,14 @@ impl App {
             PaletteAction::UsersTab => self.set_tab(Tab::Users),
             PaletteAction::StartupTab => self.set_tab(Tab::Startup),
             PaletteAction::ServicesTab => self.set_tab(Tab::Services),
-            PaletteAction::ToggleOnlyMine => self.only_my_processes = !self.only_my_processes,
-            PaletteAction::ToggleHideSystem => self.hide_system = !self.hide_system,
+            PaletteAction::ToggleOnlyMine => {
+                self.only_my_processes = !self.only_my_processes;
+                self.persist_settings();
+            }
+            PaletteAction::ToggleHideSystem => {
+                self.hide_system = !self.hide_system;
+                self.persist_settings();
+            }
             PaletteAction::Refresh => self
                 .refresh
                 .store(true, std::sync::atomic::Ordering::Relaxed),
@@ -1367,6 +1487,12 @@ impl App {
     }
 
     fn persist_settings(&mut self) {
+        // The GUI toggles the direct view fields; mirror them into `settings`
+        // before saving or a restart (or a later theme save) silently reverts
+        // them. This keeps one source of truth on disk.
+        self.settings.only_my_processes = self.only_my_processes;
+        self.settings.hide_system = self.hide_system;
+        self.settings.sort_mode = self.sort_mode;
         let _ = self.settings.save();
     }
 
@@ -1509,9 +1635,16 @@ impl App {
     }
 
     fn set_tab(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.scroll.offset = 0.0;
+            self.scroll.target = 0.0;
+            self.scroll.coast = 0.0;
+            self.scroll_drag = false;
+        }
         self.tab = tab;
         self.session.tab = tab.index();
         save_session(&self.session);
+        self.sync_scroll_metrics();
     }
 
     fn paint_header(&self, canvas: &mut Canvas) {
@@ -1546,13 +1679,89 @@ impl App {
         );
     }
 
+    fn avatar_tone(&self, index: usize) -> Color {
+        match index {
+            1 => self.theme.json_string,
+            2 => self.theme.json_number,
+            3 => self.theme.muted,
+            4 => self.theme.json_literal,
+            5 => self.theme.error,
+            6 => self.theme.json_key,
+            _ => self.theme.accent,
+        }
+    }
+
+    /// (colour emoji, deterministic letter stand-in, tone index). Emoji come
+    /// from the OS colour font via the editor's fallback chain; the letter is
+    /// used in headless renders and on OSes without colour emoji so goldens and
+    /// non-Windows builds stay byte-identical / legible.
+    fn process_avatar(p: &ProcessRecord) -> (&'static str, char, usize) {
+        let name = p.name.to_ascii_lowercase();
+        let path = match &p.path {
+            Metric::Value(value) => value.to_ascii_lowercase(),
+            Metric::Unavailable(_) => String::new(),
+        };
+        let hay = format!("{name} {path}");
+        let initial = p
+            .display_name()
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_ascii_uppercase();
+        let category = if name.contains("chrome")
+            || name.contains("firefox")
+            || name.contains("msedge")
+            || name.contains("opera")
+            || name.contains("brave")
+        {
+            ("🌐", 'B', 0)
+        } else if name.contains("code")
+            || name.contains("vim")
+            || name.contains("idea")
+            || name.contains("notepad")
+        {
+            ("📝", 'C', 2)
+        } else if name.contains("powershell")
+            || name.contains("cmd.exe")
+            || name.contains("terminal")
+            || name.contains("bash")
+            || name.contains("conhost")
+        {
+            ("⌨️", 'T', 1)
+        } else if name.contains("spotify")
+            || name.contains("vlc")
+            || name.contains("music")
+            || name.contains("video")
+        {
+            ("🎵", 'M', 5)
+        } else if name.contains("svchost")
+            || name.contains("system")
+            || name.contains("service")
+            || name.contains("windows")
+            || hay.contains("\\windows\\system32")
+        {
+            ("⚙️", 'S', 3)
+        } else if name.contains("manager") {
+            ("📊", 'M', 4)
+        } else {
+            ("📦", initial, 0)
+        };
+        (category.0, category.1, category.2)
+    }
+
+    /// Exited ghost rows are informational, not filter results. Showing them
+    /// under a short filtered list looked like random junk.
+    fn show_exited_rows(&self) -> bool {
+        self.search.trim().is_empty() && !self.only_my_processes && !self.hide_system
+    }
+
     fn paint_rows(&self, canvas: &mut Canvas) {
         let rows = self.rows();
-        let top = ROW_Y * self.scale;
-        let visible = ((self.height - FOOTER_H * self.scale - top) / (ROW_H * self.scale)).ceil()
-            as usize
-            + 1;
-        let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
+        let (top, row_h, len) = self.list_geometry();
+        let visible = ((self.height - FOOTER_H * self.scale - top) / row_h).ceil() as usize + 1;
+        let first = (self.scroll.offset / row_h) as usize;
+        let clip_h = (self.height - FOOTER_H * self.scale - top).max(0.0);
+        canvas.set_clip(Some(Rect::new(0.0, top, self.width, clip_h)));
         let spec = TextSpec {
             size: 13.0 * self.scale,
             style: FontStyle::Regular,
@@ -1560,9 +1769,12 @@ impl App {
         };
         for (i, row) in rows.iter().skip(first).take(visible).enumerate() {
             let p = row.process;
-            let y = top + (first + i) as f32 * ROW_H * self.scale;
-            if y + ROW_H * self.scale > self.height - FOOTER_H * self.scale {
-                break;
+            // Document row minus the scroll offset: row `first` lands at `top`.
+            // The old code used the absolute document Y, so scrolling pushed
+            // rows off the bottom and blanked the list after a few notches.
+            let y = top + (first + i) as f32 * row_h - self.scroll.offset;
+            if y + row_h < top || y > self.height - FOOTER_H * self.scale {
+                continue;
             }
             if self.selection == Some(p.id) {
                 canvas.fill_rect(
@@ -1576,9 +1788,85 @@ impl App {
                     crate::gfx::color::Color::rgba(accent.r, accent.g, accent.b, 42),
                 );
             }
+            let badge_d = 18.0 * self.scale;
+            let name_x = 12.0 * self.scale + COLUMN_WIDTHS[0] * self.scale;
+            let badge_x = name_x + 2.0 * self.scale;
+            let badge_y = y + (row_h - badge_d) / 2.0;
+            let icon = if self.headless {
+                None
+            } else {
+                match &p.path {
+                    Metric::Value(path) => {
+                        if !self.icon_cache.borrow().contains_key(path) {
+                            let found = crate::platform::process_icon(path);
+                            self.icon_cache.borrow_mut().insert(path.clone(), found);
+                        }
+                        let cache = self.icon_cache.borrow();
+                        cache.get(path).and_then(|entry| entry.as_ref()).cloned()
+                    }
+                    Metric::Unavailable(_) => None,
+                }
+            };
+            if let Some((iw, ih, pixels)) = icon {
+                let size = 16.0 * self.scale;
+                canvas.blit_rgba(
+                    Rect::new(
+                        badge_x + (badge_d - size) / 2.0,
+                        y + (row_h - size) / 2.0,
+                        size,
+                        size,
+                    ),
+                    iw,
+                    ih,
+                    &pixels,
+                );
+            } else {
+                let (emoji, initial, tone_index) = Self::process_avatar(p);
+                let tone = self.avatar_tone(tone_index);
+                canvas.fill_rounded_rect(
+                    Rect::new(badge_x, badge_y, badge_d, badge_d),
+                    5.0 * self.scale,
+                    Color::rgba(tone.r, tone.g, tone.b, 70),
+                );
+                let glyph = if self.headless || !cfg!(target_os = "windows") {
+                    initial.to_string()
+                } else {
+                    emoji.to_owned()
+                };
+                let glyph_w = self
+                    .fonts
+                    .measure(FontStyle::Bold, &glyph, 11.0 * self.scale);
+                canvas.draw_text(
+                    &self.fonts,
+                    &glyph,
+                    badge_x + (badge_d - glyph_w) / 2.0,
+                    badge_y + 13.0 * self.scale,
+                    TextSpec {
+                        size: 11.0 * self.scale,
+                        style: FontStyle::Bold,
+                        color: self.theme.fg,
+                    },
+                );
+            }
+            if !self.headless && cfg!(target_os = "windows") && p.is_elevated == Metric::Value(true)
+            {
+                // Small shield over the bottom-right corner of the program
+                // icon — the shield now means "admin" and nothing else.
+                canvas.draw_text(
+                    &self.fonts,
+                    "🛡️",
+                    badge_x + badge_d - 7.0 * self.scale,
+                    badge_y + badge_d - 1.0 * self.scale,
+                    TextSpec {
+                        size: 10.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.fg,
+                    },
+                );
+            }
             let cols = [
                 p.id.pid.to_string(),
-                truncate(&row.label, 32),
+                truncate(&row.label, 26),
                 p.state.as_str().to_owned(),
                 format_cpu(row.cpu),
                 format_bytes(row.memory),
@@ -1613,7 +1901,12 @@ impl App {
                 } else {
                     spec
                 };
-                canvas.draw_text(&self.fonts, text, x, y + 19.0 * self.scale, row_spec);
+                let text_x = if j == 1 {
+                    x + badge_d + 6.0 * self.scale
+                } else {
+                    x
+                };
+                canvas.draw_text(&self.fonts, text, text_x, y + 19.0 * self.scale, row_spec);
                 x += w;
             }
             let text = match &p.cmdline {
@@ -1632,42 +1925,27 @@ impl App {
                 spec,
             );
         }
-        for (i, exited) in self.snapshot.exited.iter().take(visible).enumerate() {
-            let y = top + (first + rows.len() + i) as f32 * ROW_H * self.scale;
-            if y + ROW_H * self.scale > self.height {
-                break;
+        if self.show_exited_rows() {
+            for (i, exited) in self.snapshot.exited.iter().take(visible).enumerate() {
+                let y = top + (first + len + i) as f32 * row_h - self.scroll.offset;
+                if y + row_h > self.height {
+                    break;
+                }
+                let ghost = TextSpec {
+                    color: self.theme.muted,
+                    ..spec
+                };
+                canvas.draw_text(
+                    &self.fonts,
+                    &format!("{} (exited)", exited.name),
+                    82.0 * self.scale,
+                    y + 18.0 * self.scale,
+                    ghost,
+                );
             }
-            let ghost = TextSpec {
-                color: self.theme.muted,
-                ..spec
-            };
-            canvas.draw_text(
-                &self.fonts,
-                &format!("{} (exited)", exited.name),
-                82.0 * self.scale,
-                y + 18.0 * self.scale,
-                ghost,
-            );
         }
-        let track_x = self.width - 7.0 * self.scale;
-        let track_top = ROW_Y * self.scale;
-        let track_h = (self.height - FOOTER_H * self.scale - track_top).max(0.0);
-        canvas.fill_rect(
-            Rect::new(track_x, track_top, 4.0 * self.scale, track_h),
-            self.theme.rule,
-        );
-        let viewport = self.scroll.viewport_height.max(1.0);
-        let content = self.scroll.content_height.max(viewport);
-        let thumb_h = (track_h * viewport / content)
-            .max(18.0 * self.scale)
-            .min(track_h);
-        let thumb_y = track_top
-            + (self.scroll.offset / (content - viewport).max(1.0)) * (track_h - thumb_h).max(0.0);
-        let accent = self.theme.accent;
-        canvas.fill_rect(
-            Rect::new(track_x, thumb_y, 4.0 * self.scale, thumb_h),
-            Color::rgba(accent.r, accent.g, accent.b, 150),
-        );
+        canvas.set_clip(None);
+        self.paint_scrollbar(canvas, top);
     }
 
     fn painter<'a>(&'a self, canvas: &'a mut Canvas) -> Painter<'a> {
@@ -1965,7 +2243,7 @@ impl App {
             crate::settings::SortMode::Responsive => "responsive",
         };
         let status = format!(
-            "{stream} · {} processes · CPU {} · {} · {}{sort_order} ({sort_mode}){limited} · F1 help · {} µs/tick",
+            "{stream} · {} processes · CPU {} · {} · {}{sort_order} ({sort_mode}){limited} · {} µs/tick",
             self.snapshot.processes.len(),
             format_cpu(Metric::Value(
                 self.smooth_system_cpu
@@ -2008,21 +2286,35 @@ impl App {
                 _ => false,
             };
             let accent = self.theme.accent;
+            let s = self.scale;
+            let border = 1.0 * s;
             canvas.fill_rounded_rect(
                 *r,
-                5.0 * self.scale,
+                6.0 * s,
                 if active {
                     accent
                 } else if hovered {
-                    Color::rgba(accent.r, accent.g, accent.b, 60)
+                    Color::rgba(accent.r, accent.g, accent.b, 46)
                 } else {
-                    self.theme.sel
+                    self.theme.bg
                 },
             );
-            if active {
-                canvas.fill_rect(
-                    Rect::new(r.x, r.bottom() - 2.0 * self.scale, r.w, 2.0 * self.scale),
-                    self.theme.bg,
+            // Thin theme-coloured border reads as a real control on all three
+            // themes instead of a flat translucent blob.
+            let edge = if active || hovered {
+                accent
+            } else {
+                self.theme.rule
+            };
+            canvas.fill_rect(Rect::new(r.x, r.y, r.w, border), edge);
+            canvas.fill_rect(Rect::new(r.x, r.bottom() - border, r.w, border), edge);
+            canvas.fill_rect(Rect::new(r.x, r.y, border, r.h), edge);
+            canvas.fill_rect(Rect::new(r.right() - border, r.y, border, r.h), edge);
+            if !active {
+                canvas.fill_rounded_rect(
+                    Rect::new(r.x + 7.0 * s, r.y + (r.h - 4.0 * s) / 2.0, 4.0 * s, 4.0 * s),
+                    2.0 * s,
+                    Color::rgba(accent.r, accent.g, accent.b, 170),
                 );
             }
             let label_text;
@@ -2035,21 +2327,98 @@ impl App {
             canvas.draw_text(
                 &self.fonts,
                 label,
-                r.x + 8.0 * self.scale,
+                r.x + 15.0 * self.scale,
                 r.y + 16.0 * self.scale,
                 TextSpec {
                     size: 11.0 * self.scale,
                     style: FontStyle::Bold,
-                    color: if active {
-                        self.theme.bg
-                    } else if hovered {
-                        self.theme.fg
-                    } else {
-                        self.theme.muted
-                    },
+                    color: if active { self.theme.bg } else { self.theme.fg },
                 },
             );
         }
+    }
+
+    fn tooltip_at(&self, x: f32, y: f32) -> Option<String> {
+        let s = self.scale;
+        if y <= titlebar::HEIGHT * s {
+            let names = tab_names();
+            let lay = titlebar::layout(&self.fonts, &names, self.width, s);
+            return Some(match titlebar::hit_test(&lay, x, y) {
+                TitleHit::Shield => {
+                    "🛡️ Request administrator rights · restarts elevated (UAC)".to_owned()
+                }
+                TitleHit::Minimize => "Minimize window".to_owned(),
+                TitleHit::Maximize => "Maximize / restore window".to_owned(),
+                TitleHit::Close => "Close manager".to_owned(),
+                TitleHit::Search => "Filter processes · press / to focus".to_owned(),
+                TitleHit::Tab(i) => format!(
+                    "{} tab · Ctrl+{}",
+                    names.get(i).map(|(name, _)| name.as_str()).unwrap_or("?"),
+                    i + 1
+                ),
+                _ => return None,
+            });
+        }
+        // Deliberately no footer-button tooltips: those buttons already have
+        // visible labels, so a tooltip there is noise.
+        if y >= self.height - FOOTER_H * s {
+            return None;
+        }
+        if self.tab == Tab::Processes && y > HEADER_Y * s && y < ROW_Y * s {
+            let mut edge = 12.0 * s;
+            for (i, width) in COLUMN_WIDTHS.iter().enumerate() {
+                let right = edge + *width * s;
+                if x >= edge && x < right {
+                    return Some(
+                        [
+                            "Process ID (pid)",
+                            "Process name — click to select, double-click for actions",
+                            "Run state",
+                            "CPU % — share of total CPU time",
+                            "Memory — working set",
+                            "Thread count",
+                            "Accumulated CPU time",
+                            "Time since start",
+                        ]
+                        .get(i)
+                        .map(|text| (*text).to_owned())
+                        .unwrap_or_else(|| "Column".to_owned()),
+                    );
+                }
+                edge = right;
+            }
+            return Some("Command line (falls back to image path when denied)".to_owned());
+        }
+        None
+    }
+
+    fn paint_tooltip(&self, canvas: &mut Canvas) {
+        let Some(text) = &self.tip_text else {
+            return;
+        };
+        let s = self.scale;
+        let mut p = self.painter(&mut *canvas);
+        let w = p.measure(text, 11.0, false) + 24.0 * s;
+        let h = 26.0 * s;
+        let x = (self.mouse_x + 14.0 * s)
+            .min(self.width - w - 8.0 * s)
+            .max(8.0 * s);
+        let y = (self.mouse_y + 18.0 * s)
+            .min(self.height - FOOTER_H * s - h - 6.0 * s)
+            .max(TITLE_H * s + 4.0 * s);
+        p.canvas
+            .fill_rounded_rect(Rect::new(x, y, w, h), 6.0 * s, p.theme.bg);
+        // A thin theme-coloured border instead of the old blue top strip:
+        // crisper, and it follows light / medium / dark automatically.
+        let border = 1.0 * s;
+        let edge = p.theme.rule;
+        p.canvas.fill_rect(Rect::new(x, y, w, border), edge);
+        p.canvas
+            .fill_rect(Rect::new(x, y + h - border, w, border), edge);
+        p.canvas.fill_rect(Rect::new(x, y, border, h), edge);
+        p.canvas
+            .fill_rect(Rect::new(x + w - border, y, border, h), edge);
+        p.text(text, x + 12.0 * s, y + 18.0 * s, 11.0, false, p.theme.fg);
     }
 
     fn paint_overlay(&self, canvas: &mut Canvas) {
@@ -2058,6 +2427,7 @@ impl App {
             self.paint_close_button(canvas);
         }
         self.paint_notice(canvas);
+        self.paint_tooltip(canvas);
     }
 
     fn paint_notice(&self, canvas: &mut Canvas) {
@@ -2451,6 +2821,7 @@ impl Handler for App {
             }
             Event::MouseDown { x, y, button } => {
                 let point = crate::gfx::geom::Point { x, y };
+                let (list_top, list_row_h, _) = self.list_geometry();
                 let in_chrome =
                     y <= titlebar::HEIGHT * self.scale || y >= self.height - FOOTER_H * self.scale;
                 let overlay = self.overlay_rect();
@@ -2528,12 +2899,27 @@ impl Handler for App {
                             self.run_footer_action(index);
                         }
                     }
+                } else if self.tab != Tab::Performance
+                    && x >= self.width - 14.0 * self.scale
+                    && y >= list_top
+                    && y <= self.height - FOOTER_H * self.scale
+                {
+                    self.selection = None;
+                    self.menu = None;
+                    let (thumb_y, thumb_h) = self.scrollbar_thumb(list_top);
+                    if y >= thumb_y && y <= thumb_y + thumb_h {
+                        self.scroll_drag = true;
+                    } else {
+                        let page = self.scroll.viewport_height * 0.8;
+                        self.scroll
+                            .scroll_smooth(if y < thumb_y { -page } else { page });
+                    }
                 } else if self.tab != Tab::Processes {
                     // Clicking any other tab's content is outside the process table.
                     self.selection = None;
                     self.menu = None;
                     self.hover_menu = None;
-                } else if y < ROW_Y * self.scale {
+                } else if y < list_top {
                     // A header click also clears any selection made by a previous row click.
                     self.selection = None;
                     self.menu = None;
@@ -2554,37 +2940,11 @@ impl Handler for App {
                         }
                         edge = right;
                     }
-                } else if x >= self.width - 14.0 * self.scale
-                    && y >= ROW_Y * self.scale
-                    && y <= self.height - FOOTER_H * self.scale
-                {
-                    self.selection = None;
-                    self.menu = None;
-                    let viewport = self.scroll.viewport_height.max(1.0);
-                    let content = self.scroll.content_height.max(viewport);
-                    let track_h =
-                        (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(0.0);
-                    let thumb_h = (track_h * viewport / content)
-                        .max(18.0 * self.scale)
-                        .min(track_h);
-                    let thumb_y = ROW_Y * self.scale
-                        + (self.scroll.offset / (content - viewport).max(1.0))
-                            * (track_h - thumb_h).max(0.0);
-                    if y >= thumb_y && y <= thumb_y + thumb_h {
-                        self.scroll_drag = true;
-                    } else {
-                        self.scroll.scroll_smooth(if y < thumb_y {
-                            -viewport * 0.8
-                        } else {
-                            viewport * 0.8
-                        });
-                    }
                 } else if button == MouseButton::Left {
-                    let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
-                    let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
+                    let row = ((y - list_top + self.scroll.offset) / list_row_h) as usize;
                     let clicked = self
                         .rows()
-                        .get(first + row)
+                        .get(row)
                         .map(|r| (r.process.id, r.group.clone(), r.is_group));
                     if let Some((id, group, is_group)) = clicked {
                         if is_group {
@@ -2610,6 +2970,11 @@ impl Handler for App {
             }
             Event::MouseMove { x, y } => {
                 self.mouse_idle_ticks = 0;
+                self.mouse_x = x;
+                self.mouse_y = y;
+                self.tip_target = self.tooltip_at(x, y);
+                self.tip_delay = 10;
+                self.tip_text = None;
                 if self.menu.is_some() {
                     self.hover_menu = self
                         .menu_rects()
@@ -2637,31 +3002,27 @@ impl Handler for App {
                 } else {
                     None
                 };
+                let (list_top, list_row_h, _) = self.list_geometry();
                 if self.scroll_drag {
-                    let viewport = self.scroll.viewport_height.max(1.0);
-                    let content = self.scroll.content_height.max(viewport);
-                    let track_h =
-                        (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(0.0);
-                    let thumb_h = (track_h * viewport / content)
-                        .max(18.0 * self.scale)
-                        .min(track_h);
+                    let track_h = (self.height - FOOTER_H * self.scale - list_top).max(0.0);
+                    let (_, thumb_h) = self.scrollbar_thumb(list_top);
                     let span = (track_h - thumb_h).max(1.0);
-                    let fraction =
-                        ((y - ROW_Y * self.scale - thumb_h / 2.0) / span).clamp(0.0, 1.0);
-                    let wanted = fraction * (content - viewport).max(0.0);
+                    let fraction = ((y - list_top - thumb_h / 2.0) / span).clamp(0.0, 1.0);
+                    let wanted = fraction * self.scroll.max();
                     self.scroll.coast = 0.0;
                     self.scroll.offset = wanted;
                     self.scroll.target = wanted;
                 } else {
                     self.hover_list = y > HEADER_Y * self.scale;
-                    let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
-                    let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
-                    self.hover_row =
-                        if y >= ROW_Y * self.scale && y < self.height - FOOTER_H * self.scale {
-                            self.rows().get(first + row).map(|r| r.process.id)
-                        } else {
-                            None
-                        };
+                    let row = ((y - list_top + self.scroll.offset) / list_row_h) as usize;
+                    self.hover_row = if self.tab == Tab::Processes
+                        && y >= list_top
+                        && y < self.height - FOOTER_H * self.scale
+                    {
+                        self.rows().get(row).map(|r| r.process.id)
+                    } else {
+                        None
+                    };
                     if y <= titlebar::HEIGHT * self.scale {
                         let names = tab_names();
                         let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
@@ -2672,19 +3033,24 @@ impl Handler for App {
                 }
             }
             Event::Scroll { dy, precise, .. } => {
-                self.scroll.content_height = self.rows().len() as f32 * ROW_H * self.scale;
-                self.scroll.viewport_height =
-                    (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
-                if precise {
-                    self.scroll.scroll_by(dy);
-                } else {
-                    self.scroll.scroll_smooth(dy * 3.0);
+                if self.tab != Tab::Performance {
+                    self.sync_scroll_metrics();
+                    if precise {
+                        self.scroll.scroll_by(dy);
+                    } else {
+                        // One notch is already three lines (63 px); the old
+                        // extra x3 made a single notch jump ~7 rows.
+                        self.scroll.scroll_smooth(dy);
+                    }
                 }
             }
             #[cfg(any(target_os = "windows", test))]
             Event::Pan { dx, dy, x, y } => {
                 let _ = (dx, x, y);
-                self.scroll.scroll_by(-dy);
+                if self.tab != Tab::Performance {
+                    self.sync_scroll_metrics();
+                    self.scroll.scroll_by(-dy);
+                }
             }
             #[cfg(any(target_os = "windows", test))]
             Event::PanEnd { vx, vy, .. } => {
@@ -2709,6 +3075,9 @@ impl Handler for App {
                 self.hover_list = false;
                 self.hover_row = None;
                 self.mouse_idle_ticks = 0;
+                self.tip_target = None;
+                self.tip_delay = 0;
+                self.tip_text = None;
             }
             Event::MouseUp { .. } => self.scroll_drag = false,
             Event::CloseRequested => host.quit(),
@@ -2738,6 +3107,7 @@ impl Handler for App {
             &titlebar::SearchSpec {
                 text: &self.search,
                 focused: self.search_focus,
+                headless: self.headless,
             },
         );
         self.paint_status(canvas);
@@ -2775,11 +3145,11 @@ impl Handler for App {
                 _ => CursorShape::Hand,
             };
         }
-        if y < HEADER_Y * self.scale {
-            return CursorShape::IBeam;
-        }
+        // The whole band below the bar is the sortable column header. The old
+        // split at HEADER_Y left the upper half showing an I-beam, which felt
+        // vertically off and was wrong for a click-to-sort affordance.
         if y < ROW_Y * self.scale {
-            return CursorShape::Hand; // sortable header
+            return CursorShape::Hand;
         }
         CursorShape::Arrow
     }
@@ -3009,8 +3379,8 @@ impl App {
         let s = self.scale;
         let x = 24.0 * s;
         let w = (self.width - 2.0 * x).max(200.0 * s);
-        let top = TITLE_H * s + 12.0 * s;
-        let bottom = self.height - FOOTER_H * s - 8.0 * s;
+        let top = LIST_TOP * s;
+        let (list_top, list_row_h, _) = self.list_geometry();
         let connections = &self.snapshot.connections;
         let mut p = self.painter(&mut *canvas);
         if connections.is_empty() {
@@ -3074,7 +3444,7 @@ impl App {
             self.theme.fg,
         );
 
-        let header_y = top + 34.0 * s;
+        let header_y = LIST_HEADER_Y * s;
         let cols = [70.0 * s, 110.0 * s, 150.0 * s, 90.0 * s];
         let headers = ["PROTOCOL", "LOCAL PORT", "STATE", "PID", "REMOTE ADDRESS"];
         let mut hx = x;
@@ -3089,16 +3459,21 @@ impl App {
             self.theme.rule,
         );
 
-        let row_h = 22.0 * s;
-        let first_y = header_y + 12.0 * s;
-        let visible = ((bottom - first_y) / row_h).floor().max(0.0) as usize;
-        let shown = visible.min(connections.len());
+        let first = (self.scroll.offset / list_row_h) as usize;
+        let visible = ((self.height - FOOTER_H * s - list_top) / list_row_h).ceil() as usize + 1;
+        let clip_h = (self.height - FOOTER_H * s - list_top).max(0.0);
+        p.canvas
+            .set_clip(Some(Rect::new(0.0, list_top, self.width, clip_h)));
         let state_x = x + cols[0] + cols[1];
         let pid_x = state_x + cols[2];
         let remote_x = pid_x + cols[3];
-        for (i, c) in connections.iter().take(shown).enumerate() {
-            let y = first_y + i as f32 * row_h;
-            p.row(Rect::new(x, y, w, row_h), false, i % 2 == 1);
+        for (i, c) in connections.iter().skip(first).take(visible).enumerate() {
+            let index = first + i;
+            let y = list_top + index as f32 * list_row_h - self.scroll.offset;
+            if y + list_row_h < list_top {
+                continue;
+            }
+            p.row(Rect::new(x, y, w, list_row_h), false, index % 2 == 1);
             p.text(&c.protocol, x, y + 15.0 * s, 11.0, false, self.theme.fg);
             p.text(
                 &c.local_port.to_string(),
@@ -3153,94 +3528,146 @@ impl App {
                 self.theme.fg,
             );
         }
-        if shown < connections.len() {
-            p.text(
-                &format!("showing {shown} of {} connections", connections.len()),
-                x,
-                bottom - 2.0 * s,
-                10.0,
-                false,
-                self.theme.muted,
-            );
+        p.canvas.set_clip(None);
+        self.paint_scrollbar(&mut *p.canvas, list_top);
+    }
+
+    /// Shared list table for the small system tabs. Rows are drawn in viewport
+    /// space (`document row - scroll offset`), clipped to the list area, and a
+    /// scrollbar is drawn for every tab so all entries are reachable.
+    fn paint_list_table<F>(
+        &self,
+        canvas: &mut Canvas,
+        title: &str,
+        columns: &[(&str, f32)],
+        total: usize,
+        empty: &str,
+        mut row: F,
+    ) where
+        F: FnMut(usize) -> Vec<String>,
+    {
+        let s = self.scale;
+        let x = 24.0 * s;
+        let w = (self.width - 2.0 * x).max(200.0 * s);
+        let top = LIST_TOP * s;
+        let (list_top, row_h, _) = self.list_geometry();
+        let mut p = self.painter(&mut *canvas);
+        p.section(
+            x,
+            x + w,
+            top + 10.0 * s,
+            &format!("{title} · {total} entries"),
+        );
+        let header_y = LIST_HEADER_Y * s;
+        let mut hx = x;
+        for (label, width) in columns {
+            p.text(label, hx, header_y, 10.0, true, self.theme.muted);
+            hx += width;
         }
+        p.canvas.fill_rect(
+            Rect::new(x, header_y + 6.0 * s, w, 1.0 * s),
+            self.theme.rule,
+        );
+        if total == 0 {
+            p.text(empty, x, list_top + 14.0 * s, 12.0, false, self.theme.muted);
+            return;
+        }
+        let first = (self.scroll.offset / row_h) as usize;
+        let visible = ((self.height - FOOTER_H * s - list_top) / row_h).ceil() as usize + 1;
+        let clip_h = (self.height - FOOTER_H * s - list_top).max(0.0);
+        p.canvas
+            .set_clip(Some(Rect::new(0.0, list_top, self.width, clip_h)));
+        for i in 0..visible {
+            let index = first + i;
+            if index >= total {
+                break;
+            }
+            let y = list_top + index as f32 * row_h - self.scroll.offset;
+            if y + row_h < list_top {
+                continue;
+            }
+            p.row(Rect::new(x, y, w, row_h), false, index % 2 == 1);
+            let cells = row(index);
+            let mut cx = x;
+            for (j, cell) in cells.iter().enumerate() {
+                p.text(cell, cx, y + 15.0 * s, 11.0, false, self.theme.fg);
+                if let Some((_, width)) = columns.get(j) {
+                    cx += width;
+                }
+            }
+        }
+        p.canvas.set_clip(None);
+        self.paint_scrollbar(&mut *p.canvas, list_top);
     }
 
     fn paint_users(&self, canvas: &mut Canvas) {
-        let x = 24.0 * self.scale;
-        let mut y = ROW_Y * self.scale;
-        let spec = TextSpec {
-            size: 12.0 * self.scale,
-            style: FontStyle::Regular,
-            color: self.theme.fg,
-        };
-        for group in crate::query::users(&self.snapshot) {
-            let line = format!(
-                "{:<24} {:>4} processes  {:>10}  {:>6.1}% CPU",
-                truncate(&group.user, 24),
-                group.processes.len(),
-                format_bytes(Metric::Value(group.memory)),
-                group.cpu
-            );
-            canvas.draw_text(&self.fonts, &line, x, y, spec);
-            y += 20.0 * self.scale;
-        }
+        let s = self.scale;
+        let groups = crate::query::users(&self.snapshot);
+        self.paint_list_table(
+            canvas,
+            "USERS",
+            &[
+                ("USER", 260.0 * s),
+                ("PROCESSES", 120.0 * s),
+                ("MEMORY", 140.0 * s),
+                ("CPU", 100.0 * s),
+            ],
+            groups.len(),
+            "No user data from this OS or permission level.",
+            |i| {
+                let group = &groups[i];
+                vec![
+                    truncate(&group.user, 32),
+                    group.processes.len().to_string(),
+                    format_bytes(Metric::Value(group.memory)),
+                    format!("{:.1}% CPU", group.cpu),
+                ]
+            },
+        );
     }
 
     fn paint_startup(&self, canvas: &mut Canvas) {
-        let x = 24.0 * self.scale;
-        let mut y = ROW_Y * self.scale;
-        let spec = TextSpec {
-            size: 12.0 * self.scale,
-            style: FontStyle::Regular,
-            color: self.theme.fg,
-        };
-        if self.snapshot.lists.startup.is_empty() {
-            canvas.draw_text(
-                &self.fonts,
-                "No startup entries found or permission denied.",
-                x,
-                y,
-                TextSpec {
-                    color: self.theme.muted,
-                    ..spec
-                },
-            );
-            return;
-        }
-        for item in &self.snapshot.lists.startup {
-            let mark = if item.enabled { "on " } else { "off" };
-            let line = format!("{mark}  {:<32} {}", truncate(&item.name, 32), item.source);
-            canvas.draw_text(&self.fonts, &line, x, y, spec);
-            y += 20.0 * self.scale;
-        }
+        let s = self.scale;
+        let items = &self.snapshot.lists.startup;
+        self.paint_list_table(
+            canvas,
+            "STARTUP",
+            &[
+                ("STATUS", 100.0 * s),
+                ("NAME", 360.0 * s),
+                ("SOURCE", 320.0 * s),
+            ],
+            items.len(),
+            "No startup entries found or permission denied.",
+            |i| {
+                let item = &items[i];
+                vec![
+                    if item.enabled {
+                        "enabled".to_owned()
+                    } else {
+                        "disabled".to_owned()
+                    },
+                    truncate(&item.name, 44),
+                    truncate(&item.source, 40),
+                ]
+            },
+        );
     }
 
     fn paint_services(&self, canvas: &mut Canvas) {
-        let x = 24.0 * self.scale;
-        let mut y = ROW_Y * self.scale;
-        let spec = TextSpec {
-            size: 12.0 * self.scale,
-            style: FontStyle::Regular,
-            color: self.theme.fg,
-        };
-        if self.snapshot.lists.services.is_empty() {
-            canvas.draw_text(
-                &self.fonts,
-                "No service data from this OS or permission level.",
-                x,
-                y,
-                TextSpec {
-                    color: self.theme.muted,
-                    ..spec
-                },
-            );
-            return;
-        }
-        for service in self.snapshot.lists.services.iter().take(200) {
-            let line = format!("{:<40} {}", truncate(&service.name, 40), service.state);
-            canvas.draw_text(&self.fonts, &line, x, y, spec);
-            y += 20.0 * self.scale;
-        }
+        let s = self.scale;
+        let services = &self.snapshot.lists.services;
+        self.paint_list_table(
+            canvas,
+            "SERVICES",
+            &[("SERVICE", 460.0 * s), ("STATE", 220.0 * s)],
+            services.len(),
+            "No service data from this OS or permission level.",
+            |i| {
+                let service = &services[i];
+                vec![truncate(&service.name, 56), truncate(&service.state, 24)]
+            },
+        );
     }
 }
 
@@ -3406,6 +3833,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         .recv()
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
     let mut app = App::new(first, capabilities, rx, source_name);
+    app.headless = true;
     // Golden renders must not depend on the user's config or last session:
     // every byte comes from the scripted source and this explicit spec. This
     // also keeps `--render` and the in-process golden test byte-identical even
@@ -3561,6 +3989,7 @@ mod tests {
         let snapshot = make_source("fake:big").unwrap().sample().unwrap();
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(snapshot, Vec::new(), rx, "fake:big".into());
+        app.tab = Tab::Processes;
         app.view_mode = ViewMode::Flat;
         let mut host = NullHost::default();
         app.on_event(
@@ -3731,6 +4160,107 @@ mod tests {
         );
         assert!(!app.show_help);
         assert!(app.show_about);
+    }
+
+    #[test]
+    fn hover_tooltip_appears_after_a_short_delay() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let names = tab_names();
+        let lay = titlebar::layout(&app.fonts, &names, app.width, app.scale);
+        let r = lay.shield;
+        app.on_event(
+            Event::MouseMove {
+                x: r.x + r.w / 2.0,
+                y: r.y + r.h / 2.0,
+            },
+            &mut host,
+        );
+        assert!(app.tip_target.is_some());
+        for _ in 0..12 {
+            app.on_tick(&mut host);
+        }
+        assert!(app.tip_text.is_some());
+    }
+
+    #[test]
+    fn exited_ghost_rows_are_hidden_while_filtering() {
+        let mut app = app();
+        assert!(app.show_exited_rows());
+        app.search = "manage".to_owned();
+        assert!(!app.show_exited_rows());
+        app.search.clear();
+        app.only_my_processes = true;
+        assert!(!app.show_exited_rows());
+        app.only_my_processes = false;
+        app.hide_system = true;
+        assert!(!app.show_exited_rows());
+    }
+
+    #[test]
+    fn list_geometry_uses_the_active_tab() {
+        let mut app = app();
+        app.tab = Tab::Processes;
+        let (_, process_row_h, _) = app.list_geometry();
+        app.tab = Tab::Connections;
+        let (_, conn_row_h, conn_len) = app.list_geometry();
+        assert!(process_row_h > conn_row_h);
+        assert_eq!(conn_len, app.snapshot.connections.len());
+    }
+
+    #[test]
+    fn settings_toggles_are_mirrored_into_persisted_settings() {
+        let mut app = app();
+        app.run_settings_action(5);
+        assert_eq!(app.settings.only_my_processes, app.only_my_processes);
+        app.run_settings_action(6);
+        assert_eq!(app.settings.hide_system, app.hide_system);
+    }
+
+    #[test]
+    fn scroll_view_is_clamped_when_the_list_shrinks() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.scroll.content_height = 10_000.0;
+        app.scroll.viewport_height = 500.0;
+        app.scroll.offset = 5_000.0;
+        app.scroll.target = 5_000.0;
+        app.on_tick(&mut host);
+        assert!(app.scroll.offset <= app.scroll.max());
+        assert!(app.scroll.target <= app.scroll.max());
+    }
+
+    #[test]
+    fn only_my_processes_keeps_processes_with_our_account() {
+        let mut app = app();
+        let me = "tester".to_owned();
+        let mut ours = crate::model::ProcessRecord::new(std::process::id(), 0, "manager.exe");
+        ours.user = Metric::Value(me.clone());
+        app.snapshot.processes.push(ours);
+        let mut other = crate::model::ProcessRecord::new(91_234, 0, "other.exe");
+        other.user = Metric::Value("SYSTEM".to_owned());
+        app.snapshot.processes.push(other);
+        app.only_my_processes = true;
+        app.view_mode = ViewMode::Flat;
+        let rows = app.rows();
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|row| matches!(&row.process.user, Metric::Value(user) if user == &me)));
+    }
+
+    #[test]
+    fn column_header_uses_hand_cursor() {
+        let app = app();
+        let shape = app.cursor_at(100.0, HEADER_Y * app.scale - 2.0);
+        assert!(matches!(shape, crate::ui::event::CursorShape::Hand));
+    }
+
+    #[test]
+    fn footer_buttons_do_not_show_tooltips() {
+        let app = app();
+        let (r, _) = app.footer_rects()[0];
+        assert!(app.tooltip_at(r.x + 2.0, r.y + 2.0).is_none());
     }
 
     fn click_shield(app: &mut App, host: &mut NullHost) {

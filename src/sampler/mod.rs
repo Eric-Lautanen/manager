@@ -3,7 +3,8 @@
 //! fake source.
 
 use crate::model::{
-    Capability, CpuLedger, ExitedRecord, HistoryPoint, Metric, ProcessId, Snapshot, Unavailable,
+    Capability, CpuLedger, ExitedRecord, HistoryPoint, Metric, ProcessId, Snapshot, SystemLists,
+    Unavailable,
 };
 use crate::sys::{Source, SourceError};
 use crate::time::Clock;
@@ -60,6 +61,9 @@ pub struct Sampler<S: Source, C: Clock> {
     previous: Option<Snapshot>,
     history: Ring<HistoryPoint>,
     exited: Vec<ExitedRecord>,
+    /// Startup/services change slowly, so they are refreshed periodically and
+    /// carried onto every snapshot (a fresh `sample()` otherwise has empty lists).
+    lists: SystemLists,
     tick_count: u64,
 }
 
@@ -71,6 +75,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
             previous: None,
             history: Ring::new(HISTORY_CAPACITY),
             exited: Vec::new(),
+            lists: SystemLists::default(),
             tick_count: 0,
         }
     }
@@ -202,10 +207,13 @@ impl<S: Source, C: Clock> Sampler<S, C> {
 
     fn remember(&mut self, snap: &mut Snapshot) {
         // Startup/services change slowly: refresh every 20 ticks (about 10 s) and only for
-        // real OS sources, keeping scripted scenarios deterministic.
+        // real OS sources, keeping scripted scenarios deterministic. Each sample() starts
+        // with empty lists, so the cached copy must be attached to EVERY snapshot or the
+        // Services/Startup tabs flicker empty on 19 of every 20 refreshes.
         if !self.source.name().starts_with("fake") && self.tick_count.is_multiple_of(20) {
-            snap.lists = crate::sys::system_lists::collect();
+            self.lists = crate::sys::system_lists::collect();
         }
+        snap.lists = self.lists.clone();
         self.tick_count += 1;
         let current = HistoryPoint {
             cpu: snap.system.cpu_total,
@@ -291,6 +299,25 @@ mod tests {
             assert!(FakeSource::new(name).is_ok());
         }
         assert!(FakeSource::new("nope").is_err());
+    }
+
+    #[test]
+    fn lists_are_carried_onto_every_snapshot() {
+        // Startup/services used to be attached only on tick 0 and every 20th
+        // tick; the other 19 snapshots had empty lists, so those tabs showed
+        // "no data" almost all the time.
+        let clock = AdvanceClock::new(1_765_123_200, 0);
+        let mut s = Sampler::new(FakeSource::new("steady").unwrap(), clock.clone());
+        s.lists.startup.push(crate::model::StartupItem {
+            name: "demo".to_owned(),
+            enabled: true,
+            source: "test".to_owned(),
+        });
+        let first = s.tick().unwrap();
+        assert_eq!(first.lists.startup.len(), 1);
+        clock.advance(1, 1000);
+        let second = s.tick().unwrap();
+        assert_eq!(second.lists.startup.len(), 1);
     }
 
     #[test]

@@ -139,6 +139,18 @@ mod ffi {
         pub colors: [u32; 1],
     }
 
+    /// `BITMAP` as returned by `GetObjectW` for an HBITMAP.
+    #[repr(C)]
+    pub struct Bitmap {
+        pub bm_type: i32,
+        pub bm_width: i32,
+        pub bm_height: i32,
+        pub bm_width_bytes: i32,
+        pub bm_planes: u16,
+        pub bm_bits_pixel: u16,
+        pub bm_bits: *mut c_void,
+    }
+
     /// `NCCALCSIZE_PARAMS`: we only touch `rgrc[0]` (the new client rect).
     #[repr(C)]
     pub struct NcCalcSizeParams {
@@ -711,6 +723,10 @@ mod ffi {
         pub fn release_dc(hwnd: Hwnd, hdc: Hdc) -> i32;
         #[link_name = "CreateIconIndirect"]
         pub fn create_icon_indirect(info: *const IconInfo) -> Handle;
+        #[link_name = "GetIconInfo"]
+        pub fn get_icon_info(icon: Handle, info: *mut IconInfo) -> i32;
+        #[link_name = "DestroyIcon"]
+        pub fn destroy_icon(icon: Handle) -> i32;
     }
 
     /// `FLASHWINFO` for `FlashWindowEx`.
@@ -745,6 +761,15 @@ mod ffi {
             dir: *const u16,
             show: i32,
         ) -> Hinstance;
+        /// The small (usually 16x16) icon of an executable, no COM needed.
+        #[link_name = "ExtractIconExW"]
+        pub fn extract_icon_ex_w(
+            file: *const u16,
+            index: i32,
+            large: *mut Handle,
+            small: *mut Handle,
+            icons: u32,
+        ) -> u32;
         /// `SHGetKnownFolderPath` — resolve a KNOWNFOLDERID to a path. The
         /// returned buffer is CoTaskMem-allocated (free with `co_task_mem_free`).
         #[link_name = "SHGetKnownFolderPath"]
@@ -833,6 +858,18 @@ mod ffi {
         ) -> Handle;
         #[link_name = "DeleteObject"]
         pub fn delete_object(obj: Handle) -> i32;
+        #[link_name = "GetObjectW"]
+        pub fn get_object_w(obj: Handle, size: i32, out: *mut c_void) -> i32;
+        #[link_name = "GetDIBits"]
+        pub fn get_dibits(
+            hdc: Hdc,
+            bitmap: Handle,
+            start: u32,
+            lines: u32,
+            bits: *mut c_void,
+            info: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
     }
 }
 use ffi::*;
@@ -1361,6 +1398,72 @@ fn trim_working_set() {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Best-effort small program icon, returned as `(width, height, 0xAARRGGBB
+/// pixels, top-down)`. `None` when the executable has no icon, has no alpha
+/// channel, or any Win32 step fails — callers then draw the emoji/letter badge.
+/// Bounded to 64x64 so an untrusted image path cannot drive a large allocation.
+pub fn process_icon(path: &str) -> Option<(usize, usize, Vec<u32>)> {
+    const MAX_DIM: usize = 64;
+    let file = wide(path);
+    let mut icon: Handle = null_mut();
+    // SAFETY: every handle is obtained from a documented Win32 call, checked
+    // for null, and released exactly once on every path. GetDIBits writes into
+    // a Vec sized from GetObjectW's reported dimensions, with a negative
+    // biHeight so rows come back top-down. No COM, no shell namespace, no
+    // command string — the path is passed as its own argument.
+    unsafe {
+        if extract_icon_ex_w(file.as_ptr(), 0, null_mut(), &mut icon, 1) == 0 || icon.is_null() {
+            return None;
+        }
+        let mut info: IconInfo = mem::zeroed();
+        if get_icon_info(icon, &mut info) == 0 || info.hbm_color.is_null() {
+            destroy_icon(icon);
+            return None;
+        }
+        let mut bitmap: Bitmap = mem::zeroed();
+        let got = get_object_w(
+            info.hbm_color,
+            std::mem::size_of::<Bitmap>() as i32,
+            &mut bitmap as *mut Bitmap as *mut c_void,
+        );
+        let (w, h) = (bitmap.bm_width as usize, bitmap.bm_height as usize);
+        let usable = got != 0 && w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM;
+        let mut pixels = Vec::new();
+        let mut alpha = false;
+        if usable {
+            let dc = get_dc(null_mut());
+            let mut bmi: BitmapInfo = mem::zeroed();
+            bmi.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+            bmi.header.width = w as i32;
+            bmi.header.height = -(h as i32);
+            bmi.header.planes = 1;
+            bmi.header.bit_count = 32;
+            bmi.header.compression = BI_RGB;
+            pixels = vec![0u32; w * h];
+            let ok = get_dibits(
+                dc,
+                info.hbm_color,
+                0,
+                h as u32,
+                pixels.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            alpha = ok != 0 && pixels.iter().any(|c| (*c >> 24) != 0);
+            release_dc(null_mut(), dc);
+        }
+        delete_object(info.hbm_color);
+        if !info.hbm_mask.is_null() {
+            delete_object(info.hbm_mask);
+        }
+        destroy_icon(icon);
+        if !usable || !alpha {
+            return None;
+        }
+        Some((w, h, pixels))
+    }
 }
 
 /// True when this process holds an elevated token. `GetCurrentProcess()` is the

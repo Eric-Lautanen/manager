@@ -6,7 +6,9 @@ means, and it is never the thing slowing your machine down.
 
 The window has flat, tree and app-group process views, a live summary strip, bounded history
 graphs, a filter/query box, a command palette (`Ctrl+K`), keyboard controls and a calm dark/light
-theme. Destructive actions always confirm first and are recorded in a capped audit log.
+theme. Process rows show the real program icon on Windows (emoji/letter badges where an icon is
+unavailable), and every list scrolls. Destructive actions always confirm first and are recorded
+in a capped audit log.
 
 The shield button in the title bar requests administrator rights: on Windows it shows a UAC
 prompt, starts a new elevated instance and closes this one (a process cannot be elevated in

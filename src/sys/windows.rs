@@ -76,6 +76,101 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    #[link_name = "OpenProcessToken"]
+    fn open_process_token(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+    #[link_name = "GetTokenInformation"]
+    fn get_token_information(
+        token: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        returned_len: *mut u32,
+    ) -> i32;
+    #[link_name = "LookupAccountSidW"]
+    fn lookup_account_sid_w(
+        system: *const u16,
+        sid: *mut c_void,
+        name: *mut u16,
+        name_len: *mut u32,
+        domain: *mut u16,
+        domain_len: *mut u32,
+        sid_use: *mut u32,
+    ) -> i32;
+}
+
+/// Resolve the token's account name and whether it is a full elevated token.
+/// `Capability::Owner` is advertised by this source, so leaving `user`
+/// unavailable made "Only my processes" hide everything on Windows.
+fn owner_and_elevation(handle: *mut c_void) -> (Metric<String>, Metric<bool>) {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: u32 = 1;
+    const TOKEN_ELEVATION: u32 = 20;
+    let no_owner: Metric<String> = Metric::Unavailable(Unavailable::AccessDenied);
+    let no_elevation: Metric<bool> = Metric::Unavailable(Unavailable::AccessDenied);
+    let mut token: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `handle` is a live PROCESS_QUERY_LIMITED_INFORMATION handle.
+    // GetTokenInformation writes into aligned u64/qword buffers whose sizes are
+    // passed explicitly; the SID pointer it returns points inside that buffer
+    // and is only read while the buffer is alive.
+    unsafe {
+        if open_process_token(handle, TOKEN_QUERY, &mut token) == 0 {
+            return (no_owner, no_elevation);
+        }
+        let mut buffer = [0u64; 64];
+        let mut returned: u32 = 0;
+        let mut owner = no_owner;
+        if get_token_information(
+            token,
+            TOKEN_USER,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut returned,
+        ) != 0
+        {
+            let sid = buffer[0] as usize as *mut c_void;
+            let mut name = [0u16; 256];
+            let mut name_len = name.len() as u32;
+            let mut domain = [0u16; 256];
+            let mut domain_len = domain.len() as u32;
+            let mut sid_use: u32 = 0;
+            if lookup_account_sid_w(
+                std::ptr::null(),
+                sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut sid_use,
+            ) != 0
+            {
+                let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+                let text = String::from_utf16_lossy(&name[..len]);
+                if !text.is_empty() {
+                    owner = Metric::Value(text);
+                }
+            }
+        }
+        let mut elevation: i32 = 0;
+        let mut returned_elevation: u32 = 0;
+        let elevated = if get_token_information(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevation as *mut i32).cast(),
+            4,
+            &mut returned_elevation,
+        ) != 0
+        {
+            Metric::Value(elevation != 0)
+        } else {
+            no_elevation
+        };
+        CloseHandle(token);
+        (owner, elevated)
+    }
+}
+
 extern "system" {
     fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
@@ -126,6 +221,8 @@ struct CachedDetails {
     priority: Metric<i32>,
     mem: Metric<u64>,
     mem_virtual: Metric<u64>,
+    user: Metric<String>,
+    is_elevated: Metric<bool>,
 }
 
 pub struct WindowsSource {
@@ -335,6 +432,7 @@ impl WindowsSource {
                                 Metric::Unavailable(Unavailable::AccessDenied),
                             )
                         };
+                    let (user, is_elevated) = owner_and_elevation(handle);
                     self.details.insert(
                         key,
                         CachedDetails {
@@ -344,6 +442,8 @@ impl WindowsSource {
                             priority,
                             mem,
                             mem_virtual,
+                            user,
+                            is_elevated,
                         },
                     );
                 }
@@ -354,6 +454,8 @@ impl WindowsSource {
                     rec.priority = cached.priority;
                     rec.mem = cached.mem;
                     rec.mem_virtual = cached.mem_virtual;
+                    rec.user = cached.user.clone();
+                    rec.is_elevated = cached.is_elevated;
                 }
                 rec.cpu_time = Metric::Value(kernel.seconds() + user.seconds());
                 rec.age_secs =

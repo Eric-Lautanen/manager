@@ -23,6 +23,21 @@ pub const DEFAULT_SIZE: (usize, usize) = (1280, 720);
 /// became two lines the moment the font grew.
 pub(crate) const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
 
+/// A small program icon: `(width, height, 0xAARRGGBB pixels, top-down)`.
+pub type IconBitmap = (usize, usize, Vec<u32>);
+
+/// Best-effort real program icon. Windows-only; every other OS returns `None`
+/// so the caller falls back to the deterministic emoji/letter badge.
+#[cfg(any(target_os = "windows", manager_check_win))]
+pub fn process_icon(path: &str) -> Option<IconBitmap> {
+    windows::process_icon(path)
+}
+
+#[cfg(not(any(target_os = "windows", manager_check_win)))]
+pub fn process_icon(_path: &str) -> Option<IconBitmap> {
+    None
+}
+
 // The `editor_check_*` cfgs (RUSTFLAGS) type-check one backend from another
 // OS: `manager_check_win` the Win32 backend, `manager_check_linux` the X11
 // one, `manager_check_macos` the AppKit one. Dev-only: they never link the

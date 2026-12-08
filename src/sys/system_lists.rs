@@ -81,12 +81,11 @@ fn startup_dir() -> PathBuf {
     }
 }
 
-fn startup_items() -> Vec<StartupItem> {
-    let dir = startup_dir();
+fn folder_items(dir: PathBuf, source: &str) -> Vec<StartupItem> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out: Vec<StartupItem> = entries
+    entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -97,10 +96,79 @@ fn startup_items() -> Vec<StartupItem> {
             Some(StartupItem {
                 name: label.to_owned(),
                 enabled: true,
-                source: "autostart folder".into(),
+                source: source.to_owned(),
             })
         })
-        .collect();
+        .collect()
+}
+
+/// Windows Run/RunOnce values. `reg query` is already the pattern used for
+/// services (`run_fixed`), so this stays consistent and needs no new FFI.
+#[cfg(windows)]
+fn registry_items() -> Vec<StartupItem> {
+    let mut out = Vec::new();
+    let keys = [
+        (
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "HKCU Run",
+        ),
+        (
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+            "HKLM Run",
+        ),
+    ];
+    for (key, source) in keys {
+        let Ok(output) = Command::new("reg").args(["query", key]).output() else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+                continue;
+            }
+            let upper = trimmed.to_ascii_uppercase();
+            let marker = [
+                "REG_SZ",
+                "REG_EXPAND_SZ",
+                "REG_DWORD",
+                "REG_QWORD",
+                "REG_BINARY",
+                "REG_MULTI_SZ",
+            ]
+            .iter()
+            .find_map(|kind| upper.find(kind));
+            if let Some(pos) = marker {
+                let name = trimmed[..pos].trim();
+                if !name.is_empty() {
+                    out.push(StartupItem {
+                        name: name.to_owned(),
+                        enabled: true,
+                        source: source.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn registry_items() -> Vec<StartupItem> {
+    Vec::new()
+}
+
+fn startup_items() -> Vec<StartupItem> {
+    let mut out = folder_items(startup_dir(), "autostart folder");
+    if cfg!(windows) {
+        let programdata = std::env::var("PROGRAMDATA").unwrap_or_default();
+        if !programdata.is_empty() {
+            out.extend(folder_items(
+                PathBuf::from(programdata).join("Microsoft/Windows/Start Menu/Programs/Startup"),
+                "all users startup",
+            ));
+        }
+    }
+    out.extend(registry_items());
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }

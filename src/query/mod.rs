@@ -11,6 +11,81 @@ pub struct Node<'a> {
     pub depth: usize,
 }
 
+/// Classify OS/background processes for the "hide system" view toggle. This is
+/// deliberately broader than `act::is_protected` (a kill-safety denylist): it
+/// uses the owner account, image path, OS critical flags and a list of known
+/// background host names. Never used for a safety decision.
+pub fn is_system_process(p: &ProcessRecord) -> bool {
+    if p.is_protected == Metric::Value(true) || p.is_critical == Metric::Value(true) {
+        return true;
+    }
+    if p.id.pid <= 4 {
+        return true;
+    }
+    if let Metric::Value(user) = &p.user {
+        let upper = user.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "SYSTEM" | "LOCAL SERVICE" | "NETWORK SERVICE" | "SYSTEM$"
+        ) {
+            return true;
+        }
+    }
+    if let Metric::Value(path) = &p.path {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("\\windows\\system32\\")
+            || lower.contains("\\windows\\syswow64\\")
+            || lower.contains("\\windows\\winsxs\\")
+            || lower.contains("/usr/lib/systemd/")
+            || lower.contains("/system/library/")
+        {
+            return true;
+        }
+    }
+    const NAMES: &[&str] = &[
+        "system",
+        "system idle process",
+        "registry",
+        "memory compression",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "runtimebroker.exe",
+        "fontdrvhost.exe",
+        "wmiprvse.exe",
+        "dllhost.exe",
+        "taskhostw.exe",
+        "conhost.exe",
+        "searchindexer.exe",
+        "msmpeng.exe",
+        "sihost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "ctfmon.exe",
+        "audiodg.exe",
+        "spoolsv.exe",
+        "securityhealthservice.exe",
+        "securityhealthsystray.exe",
+        "wudfhost.exe",
+        "unsecapp.exe",
+        "backgroundtaskhost.exe",
+        "applicationframehost.exe",
+        "init",
+        "systemd",
+        "launchd",
+        "kernel_task",
+        "windowserver",
+        "kthreadd",
+        "dbus-daemon",
+    ];
+    NAMES.contains(&p.name.to_ascii_lowercase().as_str())
+}
+
 impl<'a> Node<'a> {
     pub fn subtree_size(&self) -> usize {
         1 + self.children.iter().map(Node::subtree_size).sum::<usize>()
@@ -316,6 +391,38 @@ pub fn filter<'a>(snapshot: &'a Snapshot, expression: &str) -> Vec<&'a ProcessRe
         .iter()
         .filter(|p| matches(&term, p))
         .collect()
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    #[test]
+    fn system_processes_are_classified_broadly() {
+        assert!(is_system_process(&ProcessRecord::new(
+            100,
+            0,
+            "svchost.exe"
+        )));
+        assert!(is_system_process(&ProcessRecord::new(4, 0, "System")));
+        assert!(!is_system_process(&ProcessRecord::new(
+            100,
+            0,
+            "explorer.exe"
+        )));
+
+        let mut owned = ProcessRecord::new(100, 0, "helper.exe");
+        owned.user = Metric::Value("SYSTEM".to_owned());
+        assert!(is_system_process(&owned));
+
+        let mut path = ProcessRecord::new(100, 0, "tool.exe");
+        path.path = Metric::Value(r"C:\Windows\System32\tool.exe".to_owned());
+        assert!(is_system_process(&path));
+
+        let mut critical = ProcessRecord::new(100, 0, "app.exe");
+        critical.is_critical = Metric::Value(true);
+        assert!(is_system_process(&critical));
+    }
 }
 
 #[cfg(test)]
