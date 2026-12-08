@@ -126,7 +126,7 @@ pub const SECTIONS: &[Section] = &[
                 "Ctrl+1..6",
                 "processes / performance / connections / users / startup / services",
             ),
-            Binding::key("Ctrl+T", "light / dark theme", ctrl('t')),
+            Binding::key("Ctrl+T", "cycle light / medium / dark theme", ctrl('t')),
             Binding::prose("wheel", "scroll the process list"),
         ],
     },

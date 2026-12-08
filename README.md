@@ -58,7 +58,7 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `r` | reverse the current sort |
 | `t` | cycle flat / tree / apps view |
 | `Ctrl+1..6` | processes / performance / connections / users / startup / services |
-| `Ctrl+T` | light / dark theme |
+| `Ctrl+T` | cycle light / medium / dark theme |
 | `wheel` | scroll the process list |
 | `Ctrl+K / Ctrl+P` | command palette |
 | `Ctrl+G` | go to PID or listening port |

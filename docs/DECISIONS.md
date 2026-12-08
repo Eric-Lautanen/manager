@@ -152,6 +152,24 @@ commandments: when we deviate, we say why here.
   CPU affinity/efficiency mode, deep per-process detail (threads/handles/modules), and column
   chooser. These are large, OS-specific, or explicitly out of scope by user direction.
 
+## 2026-12-07 — UI redesign pass
+
+- **Chrome:** tabs are switch-only (no per-tab × or new-tab +); the CPU/memory/disk/network
+  summary strip is gone. Total CPU and total memory now label their columns in the table header.
+- **List:** grouped-by-app is the default and starts collapsed; `▸/▾` rows expand with click or
+  ←/→. Single-process groups render as ordinary rows. Hover highlights a row; click opens a
+  small action menu at the pointer (end/kill, suspend, priority, explain, copy PID).
+- **Live behaviour:** leaving the window clears the hover freeze after a few heartbeats (no
+  WM_MOUSELEAVE plumbing needed), and `Ctrl`-hold freeze remains available.
+- **Scrolling:** the editor's `ScrollState` drives wheel glides, touch coast and a visible
+  scrollbar with thumb dragging. Smooth motion is deterministic enough for golden tests because
+  headless renders don't animate.
+- **Themes:** light, medium and dark, cycled with `Ctrl+T`, plus `theme = auto|light|medium|dark`
+  in `manager.cfg`.
+- **Command line:** Windows reads the PEB's process parameters with a VM-read handle; failures
+  are honest. Since many processes refuse VM_READ, the column falls back to the image path with
+  "(command line unavailable)" rather than showing a dash.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

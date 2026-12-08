@@ -13,6 +13,14 @@ pub enum CpuConvention {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Auto,
+    Light,
+    Medium,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortMode {
     Responsive,
     Lazy,
@@ -29,6 +37,7 @@ pub struct Settings {
     pub sort_mode: SortMode,
     pub only_my_processes: bool,
     pub hide_system: bool,
+    pub theme: ThemeChoice,
     unknown: BTreeMap<String, String>,
 }
 
@@ -42,6 +51,7 @@ impl Default for Settings {
             sort_mode: SortMode::Responsive,
             only_my_processes: false,
             hide_system: false,
+            theme: ThemeChoice::Auto,
             unknown: BTreeMap::new(),
         }
     }
@@ -100,6 +110,14 @@ impl Settings {
                     s.only_my_processes = value.eq_ignore_ascii_case("true") || value == "1"
                 }
                 "hide_system" => s.hide_system = value.eq_ignore_ascii_case("true") || value == "1",
+                "theme" => {
+                    s.theme = match value.to_ascii_lowercase().as_str() {
+                        "light" => ThemeChoice::Light,
+                        "medium" => ThemeChoice::Medium,
+                        "dark" => ThemeChoice::Dark,
+                        _ => ThemeChoice::Auto,
+                    }
+                }
                 _ => {
                     s.unknown.insert(key.to_owned(), value.to_owned());
                 }
@@ -113,7 +131,7 @@ impl Settings {
         let dir = config.parent().unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(dir)?;
         let mut text = format!(
-            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\n",
+            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\ntheme = {}\n",
             self.launch_at_login,
             self.start_minimized,
             self.refresh_ms,
@@ -127,6 +145,12 @@ impl Settings {
             },
             self.only_my_processes,
             self.hide_system,
+            match self.theme {
+                ThemeChoice::Auto => "auto",
+                ThemeChoice::Light => "light",
+                ThemeChoice::Medium => "medium",
+                ThemeChoice::Dark => "dark",
+            },
         );
         for (key, value) in &self.unknown {
             text.push_str(&format!("{key} = {value}\n"));
@@ -166,6 +190,15 @@ impl Settings {
                     "responsive" => SortMode::Responsive,
                     "lazy" => SortMode::Lazy,
                     _ => return Err("sort_mode must be responsive or lazy".into()),
+                };
+            }
+            "theme" => {
+                self.theme = match value {
+                    "auto" => ThemeChoice::Auto,
+                    "light" => ThemeChoice::Light,
+                    "medium" => ThemeChoice::Medium,
+                    "dark" => ThemeChoice::Dark,
+                    _ => return Err("theme must be auto, light, medium or dark".into()),
                 };
             }
             "only_my_processes" | "hide_system" => {

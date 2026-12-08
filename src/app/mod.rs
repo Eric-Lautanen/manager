@@ -5,6 +5,7 @@
 use crate::act::{self, KillOptions};
 use crate::error::Result;
 use crate::gfx::canvas::{Canvas, TextSpec};
+use crate::gfx::color::Color;
 use crate::gfx::font::{FontStyle, FontSystem};
 use crate::gfx::geom::Rect;
 use crate::io::{self, AuditLog};
@@ -30,9 +31,8 @@ use std::time::Duration;
 
 const ROW_H: f32 = 28.0;
 const TITLE_H: f32 = 34.0;
-const SUMMARY_H: f32 = 78.0;
-const SEARCH_H: f32 = 34.0;
-const HEADER_Y: f32 = TITLE_H + SUMMARY_H + SEARCH_H; // 146
+const SEARCH_H: f32 = 30.0;
+const HEADER_Y: f32 = TITLE_H + SEARCH_H; // 64
 const ROW_Y: f32 = HEADER_Y + 26.0; // 172
 const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
 const FOOTER_H: f32 = 26.0;
@@ -156,6 +156,8 @@ struct RowView<'a> {
     process: &'a ProcessRecord,
     label: String,
     memory: Metric<u64>,
+    group: Option<String>,
+    is_group: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +202,21 @@ impl SortKey {
 struct PendingKill {
     id: ProcessId,
     force: bool,
+}
+
+const MENU_ITEMS: [&str; 6] = [
+    "End task",
+    "Force kill",
+    "Suspend / resume",
+    "Lower / restore priority",
+    "Why is this running?",
+    "Copy PID",
+];
+
+struct MenuState {
+    id: ProcessId,
+    x: f32,
+    y: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -321,17 +338,22 @@ pub struct App {
     leader: Option<ProcessId>,
     challenger: Option<(ProcessId, i64)>,
     view_mode: ViewMode,
+    expanded: std::collections::HashSet<String>,
     selection: Option<ProcessId>,
     search: String,
     search_focus: bool,
     paused: bool,
     ctrl_held: bool,
     hover_list: bool,
-    scroll: f32,
+    scroll: crate::ui::scroll::ScrollState,
+    scroll_drag: bool,
     width: f32,
     height: f32,
     scale: f32,
     hover_title: Option<TitleHit>,
+    hover_row: Option<ProcessId>,
+    mouse_idle_ticks: u64,
+    menu: Option<MenuState>,
     pending: Option<PendingKill>,
     show_help: bool,
     show_detail: bool,
@@ -363,6 +385,7 @@ impl App {
         receiver: Receiver<Snapshot>,
         source_name: String,
     ) -> Self {
+        let settings = Settings::load();
         let dark = platform::system_prefers_dark();
         let config = io::config_dir(None);
         let overrides = fs::read_to_string(config.join("keys.cfg"))
@@ -381,7 +404,6 @@ impl App {
             .ok()
             .and_then(|text| crate::alert::parse(&text).ok())
             .unwrap_or_default();
-        let settings = Settings::load();
         let session = load_session();
         let tab = Tab::from_index(session.tab);
         let sort = match session.sort {
@@ -392,8 +414,19 @@ impl App {
         };
         Self {
             fonts: FontSystem::load_embedded(),
-            theme: if dark { Theme::dark() } else { Theme::light() },
-            theme_auto: true,
+            theme: match settings.theme {
+                crate::settings::ThemeChoice::Light => Theme::light(),
+                crate::settings::ThemeChoice::Medium => Theme::medium(),
+                crate::settings::ThemeChoice::Dark => Theme::dark(),
+                crate::settings::ThemeChoice::Auto => {
+                    if dark {
+                        Theme::dark()
+                    } else {
+                        Theme::light()
+                    }
+                }
+            },
+            theme_auto: settings.theme == crate::settings::ThemeChoice::Auto,
             snapshot,
             capabilities,
             tab,
@@ -404,18 +437,23 @@ impl App {
             hide_system: settings.hide_system,
             leader: None,
             challenger: None,
-            view_mode: ViewMode::Flat,
+            view_mode: ViewMode::Apps,
+            expanded: std::collections::HashSet::new(),
             selection: None,
             search: String::new(),
             search_focus: false,
             paused: false,
             ctrl_held: false,
             hover_list: false,
-            scroll: 0.0,
+            scroll: crate::ui::scroll::ScrollState::default(),
+            scroll_drag: false,
             width: 1280.0,
             height: 720.0,
             scale: 1.0,
             hover_title: None,
+            hover_row: None,
+            mouse_idle_ticks: 0,
+            menu: None,
             pending: None,
             show_help: false,
             show_detail: false,
@@ -480,6 +518,8 @@ impl App {
                         process: p,
                         label: p.display_name(),
                         memory: p.mem,
+                        group: None,
+                        is_group: false,
                     });
                 }
             }
@@ -528,17 +568,39 @@ impl App {
                     }
                 });
                 for group in groups {
-                    let mark = if group.heuristic { " ~" } else { "" };
+                    if group.members.len() == 1 {
+                        let p = group.members[0];
+                        rows.push(RowView {
+                            process: p,
+                            label: p.display_name(),
+                            memory: p.mem,
+                            group: None,
+                            is_group: false,
+                        });
+                        continue;
+                    }
+                    let key = group.name.clone();
+                    let open = self.expanded.contains(&key);
+                    let arrow = if open { "▾" } else { "▸" };
+                    let hint = if group.heuristic { " ~" } else { "" };
                     rows.push(RowView {
                         process: group.members[0],
-                        label: format!(
-                            "{}{} ({} processes)",
-                            group.name,
-                            mark,
-                            group.members.len()
-                        ),
+                        label: format!("{arrow} {}{hint}  ×{}", group.name, group.members.len()),
                         memory: Metric::Value(group.memory),
+                        group: Some(key.clone()),
+                        is_group: true,
                     });
+                    if open {
+                        for member in group.members {
+                            rows.push(RowView {
+                                process: member,
+                                label: format!("    {}", member.display_name()),
+                                memory: member.mem,
+                                group: Some(key.clone()),
+                                is_group: false,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -622,6 +684,8 @@ impl App {
                 process: node.process,
                 label: format!("{indent}{}", node.process.display_name()),
                 memory: node.process.mem,
+                group: None,
+                is_group: false,
             });
         }
         for child in &node.children {
@@ -639,13 +703,19 @@ impl App {
             .and_then(|id| rows.iter().position(|r| r.process.id == id))
             .unwrap_or(0);
         let next = (current as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize;
-        self.selection = Some(rows[next].process.id);
-        let top = (self.scroll / (ROW_H * self.scale)) as i32;
-        if next as i32 <= top {
-            self.scroll = (next as f32 * ROW_H * self.scale).max(0.0);
-        } else if (next as f32 * ROW_H) > self.scroll + (self.height - ROW_Y - 40.0).max(80.0) {
-            self.scroll = next as f32 * ROW_H * self.scale
-                - (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
+        let next_id = rows[next].process.id;
+        let count = rows.len();
+        drop(rows);
+        self.selection = Some(next_id);
+        let view_h = (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
+        self.scroll.content_height = count as f32 * ROW_H * self.scale;
+        self.scroll.viewport_height = view_h;
+        let row_y = next as f32 * ROW_H * self.scale;
+        if row_y < self.scroll.offset {
+            self.scroll.scroll_by(row_y - self.scroll.offset);
+        } else if row_y + ROW_H * self.scale > self.scroll.offset + view_h {
+            self.scroll
+                .scroll_by(row_y + ROW_H * self.scale - self.scroll.offset - view_h);
         }
     }
 
@@ -654,6 +724,21 @@ impl App {
     }
 
     fn on_tick(&mut self, host: &mut dyn Host) {
+        self.mouse_idle_ticks += 1;
+        // No MouseMove arrives once the pointer leaves the window; clear the hover freeze
+        // after a few heartbeats so live updates resume.
+        let content = self.rows().len() as f32 * ROW_H * self.scale;
+        self.scroll.content_height = content;
+        self.scroll.viewport_height =
+            (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
+        if self.scroll.step(40.0) {
+            // The glide is moving the view; the redraw at the end of this tick covers it.
+            self.hover_list = false;
+        }
+        if self.mouse_idle_ticks > 8 && self.hover_list {
+            self.hover_list = false;
+            self.hover_row = None;
+        }
         if self.start_minimized && !self.minimized_once {
             host.minimize();
             self.minimized_once = true;
@@ -750,14 +835,7 @@ impl App {
             return;
         };
         match PALETTE[index].1 {
-            PaletteAction::Theme => {
-                self.theme_auto = false;
-                self.theme = if self.theme.bg == Theme::dark().bg {
-                    Theme::light()
-                } else {
-                    Theme::dark()
-                };
-            }
+            PaletteAction::Theme => self.cycle_theme(),
             PaletteAction::Flat => self.view_mode = ViewMode::Flat,
             PaletteAction::Tree => self.view_mode = ViewMode::Tree,
             PaletteAction::Apps => self.view_mode = ViewMode::Apps,
@@ -822,6 +900,58 @@ impl App {
             };
             let _ = act::priority(&snapshot, pid, level, &mut audit, &clock);
         });
+    }
+
+    fn menu_rects(&self) -> Vec<(Rect, usize)> {
+        let Some(menu) = &self.menu else {
+            return Vec::new();
+        };
+        let w = 210.0 * self.scale;
+        let item_h = 24.0 * self.scale;
+        let h = MENU_ITEMS.len() as f32 * item_h;
+        let x = menu.x.min(self.width - w - 4.0).max(4.0);
+        let y = menu.y.min(self.height - h - 4.0).max(4.0);
+        (0..MENU_ITEMS.len())
+            .map(|i| (Rect::new(x, y + i as f32 * item_h, w, item_h), i))
+            .collect()
+    }
+
+    fn run_menu_action(&mut self, index: usize, host: &mut dyn Host) {
+        let Some(menu) = self.menu.take() else { return };
+        self.selection = Some(menu.id);
+        match index {
+            0 => {
+                self.pending = Some(PendingKill {
+                    id: menu.id,
+                    force: false,
+                })
+            }
+            1 => {
+                self.pending = Some(PendingKill {
+                    id: menu.id,
+                    force: true,
+                })
+            }
+            2 => {
+                let suspended = self
+                    .snapshot
+                    .find(&menu.id)
+                    .is_some_and(|p| p.state == crate::model::ProcessState::Stopped);
+                self.run_signal(if suspended {
+                    crate::sys::actions::Signal::Resume
+                } else {
+                    crate::sys::actions::Signal::Suspend
+                });
+            }
+            3 => self.toggle_priority(),
+            4 => self.show_why = true,
+            5 => {
+                if let Some(p) = self.snapshot.find(&menu.id) {
+                    host.clipboard_set(&p.id.pid.to_string());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn run_goto(&mut self, text: &str) {
@@ -889,14 +1019,7 @@ impl App {
         let label = key_label(key, mods);
         if let Some(action) = self.override_action(&label) {
             match action {
-                "theme" => {
-                    self.theme_auto = false;
-                    self.theme = if self.theme.bg == Theme::dark().bg {
-                        Theme::light()
-                    } else {
-                        Theme::dark()
-                    };
-                }
+                "theme" => self.cycle_theme(),
                 "palette" => self.palette_open = true,
                 "help" => self.show_help = !self.show_help,
                 "quit" => host.quit(),
@@ -938,15 +1061,30 @@ impl App {
             Key::Char('/') => self.search_focus = true,
             Key::Up => self.move_selection(-1),
             Key::Down => self.move_selection(1),
-            Key::Char(' ') => self.paused = !self.paused,
-            Key::Char('t') if mods.ctrl => {
-                self.theme_auto = false;
-                self.theme = if self.theme.bg == Theme::dark().bg {
-                    Theme::light()
-                } else {
-                    Theme::dark()
-                };
+            Key::Right => {
+                let group = self.selection.and_then(|id| {
+                    self.rows()
+                        .iter()
+                        .find(|r| r.process.id == id)
+                        .and_then(|r| r.group.clone())
+                });
+                if let Some(key) = group {
+                    self.expanded.insert(key);
+                }
             }
+            Key::Left => {
+                let group = self.selection.and_then(|id| {
+                    self.rows()
+                        .iter()
+                        .find(|r| r.process.id == id)
+                        .and_then(|r| r.group.clone())
+                });
+                if let Some(key) = group {
+                    self.expanded.remove(&key);
+                }
+            }
+            Key::Char(' ') => self.paused = !self.paused,
+            Key::Char('t') if mods.ctrl => self.cycle_theme(),
             Key::Char('1') if mods.ctrl => self.set_tab(Tab::Processes),
             Key::Char('2') if mods.ctrl => self.set_tab(Tab::Performance),
             Key::Char('3') if mods.ctrl => self.set_tab(Tab::Connections),
@@ -998,72 +1136,21 @@ impl App {
         }
     }
 
+    fn cycle_theme(&mut self) {
+        self.theme_auto = false;
+        self.theme = if self.theme.bg == Theme::light().bg {
+            Theme::medium()
+        } else if self.theme.bg == Theme::medium().bg {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+    }
+
     fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.session.tab = tab.index();
         save_session(&self.session);
-    }
-
-    fn paint_summary(&self, canvas: &mut Canvas) {
-        let s = &self.snapshot.system;
-        let y = (titlebar::HEIGHT * self.scale).round();
-        let r = Rect::new(0.0, y, self.width, SUMMARY_H * self.scale);
-        canvas.fill_rect(r, self.theme.code_bg);
-        let label = |canvas: &mut Canvas, text: String, x: f32| {
-            canvas.draw_text(
-                &self.fonts,
-                &text,
-                x,
-                y + 24.0 * self.scale,
-                TextSpec {
-                    size: 12.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.muted,
-                },
-            );
-        };
-        let value = |canvas: &mut Canvas, text: String, x: f32| {
-            canvas.draw_text(
-                &self.fonts,
-                &text,
-                x,
-                y + 50.0 * self.scale,
-                TextSpec {
-                    size: 20.0 * self.scale,
-                    style: FontStyle::Regular,
-                    color: self.theme.fg,
-                },
-            );
-        };
-        let cols = [24.0, 210.0, 396.0, 582.0];
-        label(canvas, "CPU".into(), cols[0]);
-        value(canvas, format_cpu(s.cpu_total), cols[0]);
-        label(canvas, "MEMORY".into(), cols[1]);
-        value(
-            canvas,
-            format!(
-                "{} / {}",
-                format_bytes(s.mem_used),
-                format_bytes(s.mem_total)
-            ),
-            cols[1],
-        );
-        label(canvas, "DISK".into(), cols[2]);
-        value(canvas, format_bps(s.disk_read_bps).to_string(), cols[2]);
-        label(canvas, "NETWORK".into(), cols[3]);
-        value(canvas, format_bps(s.net_rx_bps).to_string(), cols[3]);
-        let health = format!("memory: {}", s.memory_health.as_str());
-        canvas.draw_text(
-            &self.fonts,
-            &health,
-            self.width - 160.0 * self.scale,
-            y + 24.0 * self.scale,
-            TextSpec {
-                size: 11.0 * self.scale,
-                style: FontStyle::Regular,
-                color: self.theme.muted,
-            },
-        );
     }
 
     fn paint_header(&self, canvas: &mut Canvas) {
@@ -1073,17 +1160,18 @@ impl App {
             style: FontStyle::Bold,
             color: self.theme.muted,
         };
+        let headers = [
+            "PID".to_owned(),
+            "NAME".to_owned(),
+            "STATE".to_owned(),
+            format_cpu(self.snapshot.system.cpu_total),
+            format_bytes(self.snapshot.system.mem_used),
+            "THREADS".to_owned(),
+            "CPU TIME".to_owned(),
+            "AGE".to_owned(),
+        ];
         let mut x = 12.0 * self.scale;
-        for (text, w) in [
-            ("PID", COLUMN_WIDTHS[0]),
-            ("NAME", COLUMN_WIDTHS[1]),
-            ("STATE", COLUMN_WIDTHS[2]),
-            ("CPU%", COLUMN_WIDTHS[3]),
-            ("MEMORY", COLUMN_WIDTHS[4]),
-            ("THREADS", COLUMN_WIDTHS[5]),
-            ("CPU TIME", COLUMN_WIDTHS[6]),
-            ("AGE", COLUMN_WIDTHS[7]),
-        ] {
+        for (text, w) in headers.iter().zip(COLUMN_WIDTHS) {
             canvas.draw_text(&self.fonts, text, x, y, spec);
             x += w * self.scale;
         }
@@ -1101,7 +1189,7 @@ impl App {
         let visible = ((self.height - FOOTER_H * self.scale - top) / (ROW_H * self.scale)).ceil()
             as usize
             + 1;
-        let first = (self.scroll / (ROW_H * self.scale)) as usize;
+        let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
         let spec = TextSpec {
             size: 13.0 * self.scale,
             style: FontStyle::Regular,
@@ -1117,6 +1205,12 @@ impl App {
                 canvas.fill_rect(
                     Rect::new(0.0, y, self.width, ROW_H * self.scale),
                     self.theme.sel,
+                );
+            } else if self.hover_row == Some(p.id) {
+                let accent = self.theme.accent;
+                canvas.fill_rect(
+                    Rect::new(0.0, y, self.width, ROW_H * self.scale),
+                    crate::gfx::color::Color::rgba(accent.r, accent.g, accent.b, 42),
                 );
             }
             let cols = [
@@ -1147,10 +1241,25 @@ impl App {
                         );
                     }
                 }
-                canvas.draw_text(&self.fonts, text, x, y + 19.0 * self.scale, spec);
+                let row_spec = if row.is_group {
+                    TextSpec {
+                        style: FontStyle::Bold,
+                        color: self.theme.fg,
+                        ..spec
+                    }
+                } else {
+                    spec
+                };
+                canvas.draw_text(&self.fonts, text, x, y + 19.0 * self.scale, row_spec);
                 x += w;
             }
-            let text = format_metric(p.cmdline.clone(), 0);
+            let text = match &p.cmdline {
+                Metric::Value(line) => line.clone(),
+                Metric::Unavailable(_) => match &p.path {
+                    Metric::Value(path) => format!("{path} (command line unavailable)"),
+                    Metric::Unavailable(_) => "—".into(),
+                },
+            };
             let chars = ((self.width - x - 12.0 * self.scale) / (7.0 * self.scale)) as usize;
             canvas.draw_text(
                 &self.fonts,
@@ -1177,11 +1286,30 @@ impl App {
                 ghost,
             );
         }
+        let track_x = self.width - 7.0 * self.scale;
+        let track_top = ROW_Y * self.scale;
+        let track_h = (self.height - FOOTER_H * self.scale - track_top).max(0.0);
+        canvas.fill_rect(
+            Rect::new(track_x, track_top, 4.0 * self.scale, track_h),
+            self.theme.rule,
+        );
+        let viewport = self.scroll.viewport_height.max(1.0);
+        let content = self.scroll.content_height.max(viewport);
+        let thumb_h = (track_h * viewport / content)
+            .max(18.0 * self.scale)
+            .min(track_h);
+        let thumb_y = track_top
+            + (self.scroll.offset / (content - viewport).max(1.0)) * (track_h - thumb_h).max(0.0);
+        let accent = self.theme.accent;
+        canvas.fill_rect(
+            Rect::new(track_x, thumb_y, 4.0 * self.scale, thumb_h),
+            Color::rgba(accent.r, accent.g, accent.b, 150),
+        );
     }
 
     fn paint_search(&self, canvas: &mut Canvas) {
-        let y = (titlebar::HEIGHT * self.scale + SUMMARY_H * self.scale).round();
-        let r = Rect::new(0.0, y, self.width, 34.0 * self.scale);
+        let y = (TITLE_H * self.scale).round();
+        let r = Rect::new(0.0, y, self.width, SEARCH_H * self.scale);
         canvas.fill_rect(r, self.theme.bg);
         let prompt = if self.search_focus {
             format!("filter: {}▌", self.search)
@@ -1263,6 +1391,31 @@ impl App {
     }
 
     fn paint_overlay(&self, canvas: &mut Canvas) {
+        if self.menu.is_some() {
+            let rects = self.menu_rects();
+            if let Some((r, _)) = rects.first() {
+                let h = rects.len() as f32 * 24.0 * self.scale;
+                canvas.fill_rect(Rect::new(r.x, r.y, r.w, h), self.theme.code_bg);
+                canvas.fill_rect(
+                    Rect::new(r.x, r.y, r.w, 2.0 * self.scale),
+                    self.theme.accent,
+                );
+            }
+            for ((r, _index), label) in rects.iter().zip(MENU_ITEMS.iter()) {
+                canvas.draw_text(
+                    &self.fonts,
+                    label,
+                    r.x + 12.0 * self.scale,
+                    r.y + 16.0 * self.scale,
+                    TextSpec {
+                        size: 12.0 * self.scale,
+                        style: FontStyle::Regular,
+                        color: self.theme.fg,
+                    },
+                );
+            }
+            return;
+        }
         if let Some(text) = &self.goto {
             let w = 320.0 * self.scale;
             let h = 44.0 * self.scale;
@@ -1585,7 +1738,19 @@ impl Handler for App {
                 }
             }
             Event::MouseDown { x, y, button } => {
-                if y <= titlebar::HEIGHT * self.scale {
+                if self.menu.is_some() {
+                    if button == MouseButton::Left {
+                        if let Some((_, index)) = self
+                            .menu_rects()
+                            .into_iter()
+                            .find(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
+                        {
+                            self.run_menu_action(index, host);
+                        } else {
+                            self.menu = None;
+                        }
+                    }
+                } else if y <= titlebar::HEIGHT * self.scale {
                     let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
                     match titlebar::hit_test(&lay, x, y) {
@@ -1615,17 +1780,78 @@ impl Handler for App {
                         }
                         edge = right;
                     }
+                } else if x >= self.width - 14.0 * self.scale
+                    && y >= ROW_Y * self.scale
+                    && y <= self.height - FOOTER_H * self.scale
+                {
+                    let viewport = self.scroll.viewport_height.max(1.0);
+                    let content = self.scroll.content_height.max(viewport);
+                    let track_h =
+                        (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(0.0);
+                    let thumb_h = (track_h * viewport / content)
+                        .max(18.0 * self.scale)
+                        .min(track_h);
+                    let thumb_y = ROW_Y * self.scale
+                        + (self.scroll.offset / (content - viewport).max(1.0))
+                            * (track_h - thumb_h).max(0.0);
+                    if y >= thumb_y && y <= thumb_y + thumb_h {
+                        self.scroll_drag = true;
+                    } else {
+                        self.scroll.scroll_smooth(if y < thumb_y {
+                            -viewport * 0.8
+                        } else {
+                            viewport * 0.8
+                        });
+                    }
                 } else if button == MouseButton::Left {
                     let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
-                    let first = (self.scroll / (ROW_H * self.scale)) as usize;
-                    let rows = self.rows();
-                    if let Some(r) = rows.get(first + row) {
-                        self.selection = Some(r.process.id);
+                    let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
+                    let clicked = self
+                        .rows()
+                        .get(first + row)
+                        .map(|r| (r.process.id, r.group.clone(), r.is_group));
+                    if let Some((id, group, is_group)) = clicked {
+                        if is_group {
+                            if let Some(key) = group {
+                                if !self.expanded.remove(&key) {
+                                    self.expanded.insert(key);
+                                }
+                            }
+                        } else {
+                            self.selection = Some(id);
+                            self.menu = Some(MenuState { id, x, y });
+                        }
                     }
                 }
             }
             Event::MouseMove { x, y } => {
+                self.mouse_idle_ticks = 0;
+                if self.scroll_drag {
+                    let viewport = self.scroll.viewport_height.max(1.0);
+                    let content = self.scroll.content_height.max(viewport);
+                    let track_h =
+                        (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(0.0);
+                    let thumb_h = (track_h * viewport / content)
+                        .max(18.0 * self.scale)
+                        .min(track_h);
+                    let span = (track_h - thumb_h).max(1.0);
+                    let fraction =
+                        ((y - ROW_Y * self.scale - thumb_h / 2.0) / span).clamp(0.0, 1.0);
+                    let wanted = fraction * (content - viewport).max(0.0);
+                    self.scroll.coast = 0.0;
+                    self.scroll.offset = wanted;
+                    self.scroll.target = wanted;
+                    return;
+                }
                 self.hover_list = y > HEADER_Y * self.scale;
+                let first = (self.scroll.offset / (ROW_H * self.scale)) as usize;
+                let row = ((y - ROW_Y * self.scale) / (ROW_H * self.scale)) as usize;
+                self.hover_row =
+                    if y >= ROW_Y * self.scale && y < self.height - FOOTER_H * self.scale {
+                        self.rows().get(first + row).map(|r| r.process.id)
+                    } else {
+                        None
+                    };
                 if y <= titlebar::HEIGHT * self.scale {
                     let names = tab_names();
                     let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
@@ -1634,11 +1860,25 @@ impl Handler for App {
                     self.hover_title = None;
                 }
             }
-            Event::Scroll { dy, .. } => {
-                let max = (self.rows().len() as f32 * ROW_H * self.scale
-                    - (self.height - FOOTER_H * self.scale - ROW_Y * self.scale))
-                    .max(0.0);
-                self.scroll = (self.scroll + dy).clamp(0.0, max);
+            Event::Scroll { dy, precise, .. } => {
+                self.scroll.content_height = self.rows().len() as f32 * ROW_H * self.scale;
+                self.scroll.viewport_height =
+                    (self.height - FOOTER_H * self.scale - ROW_Y * self.scale).max(80.0);
+                if precise {
+                    self.scroll.scroll_by(dy);
+                } else {
+                    self.scroll.scroll_smooth(dy * 3.0);
+                }
+            }
+            #[cfg(any(target_os = "windows", test))]
+            Event::Pan { dx, dy, x, y } => {
+                let _ = (dx, x, y);
+                self.scroll.scroll_by(-dy);
+            }
+            #[cfg(any(target_os = "windows", test))]
+            Event::PanEnd { vx, vy, .. } => {
+                let _ = vx;
+                self.scroll.coast_from(-vy);
             }
             Event::Tick => self.on_tick(host),
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos")), test))]
@@ -1654,7 +1894,9 @@ impl Handler for App {
                 self.session.tab = self.tab.index();
                 save_session(&self.session);
             }
+            Event::MouseUp { .. } => self.scroll_drag = false,
             Event::CloseRequested => host.quit(),
+            #[cfg(any(target_os = "windows", target_os = "macos", test))]
             _ => {}
         }
         if redraw {
@@ -1676,7 +1918,6 @@ impl Handler for App {
             self.tab as usize,
             self.hover_title,
         );
-        self.paint_summary(canvas);
         self.paint_search(canvas);
         match self.tab {
             Tab::Processes => {
@@ -2187,6 +2428,39 @@ mod tests {
             &mut host,
         );
         assert!(!app.ctrl_held);
+    }
+
+    #[test]
+    fn context_menu_actions_are_bounded_and_copy_the_pid() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let id = app.snapshot.processes[0].id;
+        app.menu = Some(MenuState {
+            id,
+            x: 5000.0,
+            y: 5000.0,
+        });
+        let rects = app.menu_rects();
+        assert_eq!(rects.len(), MENU_ITEMS.len());
+        for (r, _) in &rects {
+            assert!(r.right() <= app.width + 0.5);
+            assert!(r.bottom() <= app.height + 0.5);
+        }
+        app.run_menu_action(5, &mut host);
+        assert!(app.menu.is_none());
+        assert_eq!(host.clipboard.as_deref(), Some(id.pid.to_string().as_str()));
+    }
+
+    #[test]
+    fn theme_cycles_through_three_choices() {
+        let mut app = app();
+        assert_eq!(app.theme.bg, Theme::dark().bg);
+        app.cycle_theme();
+        assert_eq!(app.theme.bg, Theme::light().bg);
+        app.cycle_theme();
+        assert_eq!(app.theme.bg, Theme::medium().bg);
+        app.cycle_theme();
+        assert_eq!(app.theme.bg, Theme::dark().bg);
     }
 
     #[test]

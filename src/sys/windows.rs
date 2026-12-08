@@ -135,6 +135,113 @@ impl WindowsSource {
         String::from_utf16_lossy(&wide[..len])
     }
 
+    /// Read the process's own command line from its PEB. `PROCESS_QUERY_LIMITED_INFORMATION` is
+    /// not enough for this, so callers open a second handle with VM read rights. A failure is
+    /// reported as Unavailable rather than replaced with the image path.
+    fn command_line(handle: *mut c_void) -> Option<String> {
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        struct BasicInfo {
+            reserved1: *mut c_void,
+            peb: *mut c_void,
+            reserved2: [*mut c_void; 2],
+            unique_process_id: usize,
+            inherited_from_unique_process_id: usize,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            padding: u32,
+            buffer: *mut u16,
+        }
+
+        extern "system" {
+            fn NtQueryInformationProcess(
+                process: *mut c_void,
+                class: u32,
+                info: *mut c_void,
+                length: u32,
+                used: *mut u32,
+            ) -> i32;
+            fn ReadProcessMemory(
+                process: *mut c_void,
+                base: *const c_void,
+                buffer: *mut c_void,
+                size: usize,
+                used: *mut usize,
+            ) -> i32;
+        }
+        const PROCESS_BASIC_INFORMATION: u32 = 0;
+        const PROCESS_PARAMETERS_OFFSET: usize = 0x20;
+        const COMMAND_LINE_OFFSET: usize = 0x68;
+
+        // SAFETY: every read targets a local buffer whose size matches the requested bytes;
+        // pointers come from the OS's own PEB and are only dereferenced through ReadProcessMemory,
+        // never directly. A process exiting mid-read simply makes a call fail with None.
+        unsafe {
+            let mut info = BasicInfo {
+                reserved1: std::ptr::null_mut(),
+                peb: std::ptr::null_mut(),
+                reserved2: [std::ptr::null_mut(); 2],
+                unique_process_id: 0,
+                inherited_from_unique_process_id: 0,
+            };
+            if NtQueryInformationProcess(
+                handle,
+                PROCESS_BASIC_INFORMATION,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<BasicInfo>() as u32,
+                std::ptr::null_mut(),
+            ) != 0
+                || info.peb.is_null()
+            {
+                return None;
+            }
+            let mut params: *mut c_void = std::ptr::null_mut();
+            let params_addr = (info.peb as usize + PROCESS_PARAMETERS_OFFSET) as *const c_void;
+            if ReadProcessMemory(
+                handle,
+                params_addr,
+                &mut params as *mut _ as *mut c_void,
+                8,
+                std::ptr::null_mut(),
+            ) == 0
+                || params.is_null()
+            {
+                return None;
+            }
+            let mut text = UnicodeString::default();
+            let cmd_addr = (params as usize + COMMAND_LINE_OFFSET) as *const c_void;
+            if ReadProcessMemory(
+                handle,
+                cmd_addr,
+                &mut text as *mut _ as *mut c_void,
+                std::mem::size_of::<UnicodeString>(),
+                std::ptr::null_mut(),
+            ) == 0
+                || text.buffer.is_null()
+                || text.length == 0
+            {
+                return None;
+            }
+            let mut wide = vec![0u16; text.length as usize / 2];
+            if ReadProcessMemory(
+                handle,
+                text.buffer as *const c_void,
+                wide.as_mut_ptr() as *mut c_void,
+                text.length as usize,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&wide))
+        }
+    }
+
     fn process_record(entry: &ProcessEntry32W) -> ProcessRecord {
         let name = Self::name_from_wide(&entry.exe_file);
         let mut rec = ProcessRecord::new(entry.pid, 0, name);
@@ -164,6 +271,15 @@ impl WindowsSource {
                 let mut len = wide.len() as u32;
                 if QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len) != 0 {
                     rec.path = Metric::Value(Self::name_from_wide(&wide[..len as usize]));
+                }
+                // A fresh handle with VM read rights is opened and closed locally;
+                // failure leaves the metric unavailable.
+                let read_handle = OpenProcess(0x0400 | 0x0010, 0, entry.pid);
+                if !read_handle.is_null() {
+                    if let Some(line) = Self::command_line(read_handle) {
+                        rec.cmdline = Metric::Value(crate::model::sanitize(&line, 4096));
+                    }
+                    CloseHandle(read_handle);
                 }
                 rec.cpu_time = Metric::Value(kernel.seconds() + user.seconds());
                 let creation_unix = creation.seconds() - 11_644_473_600.0;

@@ -240,6 +240,7 @@ fn execute(args: Vec<String>) -> Result<(), String> {
                 println!("sort_mode = {:?}", settings.sort_mode);
                 println!("only_my_processes = {}", settings.only_my_processes);
                 println!("hide_system = {}", settings.hide_system);
+                println!("theme = {:?}", settings.theme);
             }
             return Ok(());
         }
@@ -662,7 +663,14 @@ fn info(opts: &Options, p: &crate::model::ProcessRecord) {
     println!("State       {}", p.state.as_str());
     println!("Parent      {:?}", p.parent_pid);
     println!("Path        {}", p.path);
-    println!("Command     {}", p.cmdline);
+    let command = match &p.cmdline {
+        Metric::Value(line) => line.clone(),
+        Metric::Unavailable(_) => match &p.path {
+            Metric::Value(path) => format!("{path} (command line unavailable)"),
+            Metric::Unavailable(_) => "—".into(),
+        },
+    };
+    println!("Command     {}", truncate(&command, 400));
     println!("User        {}", p.user);
     println!("Started     {}", format_utc(p.start / 1000));
     println!("Age         {}", p.age_secs);

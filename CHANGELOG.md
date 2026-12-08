@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — UI redesign
+
+- Switch-only tabs, no summary strip; totals moved into the column headers.
+- Grouped/collapsed process rows, hover highlight, and a cursor-side action menu.
+- Smooth inertial scrolling with a draggable scrollbar.
+- Hover freeze clears when the pointer leaves the app; three themes and a theme setting.
+- Command-line column falls back to the executable path when the OS refuses the read.
+
 ## Unreleased — gap-filling round
 
 - Real KeyUp events and Ctrl-held list freeze; lazy/responsive sort with hysteresis.

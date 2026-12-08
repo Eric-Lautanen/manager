@@ -45,6 +45,28 @@ impl Theme {
             content_max_width: 1500.0,
         }
     }
+    /// A balanced slate theme between the two extremes: easier than pure dark in a bright
+    /// room and calmer than pure light at night.
+    pub fn medium() -> Self {
+        Self {
+            bg: Color::hex(0x2A3038),
+            fg: Color::hex(0xE2E8F0),
+            muted: Color::hex(0xA0AAB8),
+            accent: Color::hex(0x7AA2F7),
+            code_bg: Color::hex(0x343B45),
+            rule: Color::hex(0x4A5462),
+            quote_bar: Color::hex(0x4A5462),
+            json_key: Color::hex(0x9ACEFF),
+            json_string: Color::hex(0xB8D8FF),
+            json_number: Color::hex(0xE5B07C),
+            json_literal: Color::hex(0xC4B5FD),
+            error: Color::hex(0xF7768E),
+            sel: Color::rgba(122, 162, 247, 72),
+            base_size: 16.0,
+            content_max_width: 1500.0,
+        }
+    }
+
     pub fn dark() -> Self {
         Self {
             bg: Color::hex(0x0D1117),
