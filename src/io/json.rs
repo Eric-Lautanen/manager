@@ -61,9 +61,26 @@ pub fn object(fields: Vec<(&str, Value)>) -> Value {
     Value::Obj(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
 }
 
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!("JSON nested deeper than {MAX_DEPTH} levels"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -205,32 +222,38 @@ impl<'a> Parser<'a> {
 
     fn array(&mut self) -> Result<Value, String> {
         self.expect(b'[')?;
+        self.enter()?;
         let mut items = Vec::new();
         self.skip_space();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.leave();
             return Ok(Value::Arr(items));
         }
-        loop {
+        let result = loop {
             items.push(self.value()?);
             self.skip_space();
             match self.bump() {
                 Some(b',') => continue,
-                Some(b']') => return Ok(Value::Arr(items)),
+                Some(b']') => break Ok(Value::Arr(items)),
                 _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
             }
-        }
+        };
+        self.leave();
+        result
     }
 
     fn object_body(&mut self) -> Result<Value, String> {
         self.expect(b'{')?;
+        self.enter()?;
         let mut fields = Vec::new();
         self.skip_space();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.leave();
             return Ok(Value::Obj(fields));
         }
-        loop {
+        let result = loop {
             self.skip_space();
             let key = self.string()?;
             self.skip_space();
@@ -240,10 +263,12 @@ impl<'a> Parser<'a> {
             self.skip_space();
             match self.bump() {
                 Some(b',') => continue,
-                Some(b'}') => return Ok(Value::Obj(fields)),
+                Some(b'}') => break Ok(Value::Obj(fields)),
                 _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
             }
-        }
+        };
+        self.leave();
+        result
     }
 
     fn object(&mut self) -> Result<Value, String> {
@@ -255,6 +280,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let value = parser.value()?;
     parser.skip_space();

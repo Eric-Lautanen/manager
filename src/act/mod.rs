@@ -6,6 +6,7 @@ use crate::model::{Metric, ProcessId, ProcessRecord, Snapshot};
 use crate::sys::actions::{self, ActionError, Signal};
 use crate::time::Clock;
 use std::fmt;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -87,6 +88,11 @@ pub fn is_protected(p: &ProcessRecord) -> bool {
 }
 
 pub fn resolve(snapshot: &Snapshot, target: &str) -> Result<Vec<ProcessId>, ActError> {
+    // `contains("")` matches every process; with --all/--tree that turned a
+    // blank CLI argument into a mass kill. Never treat it as a name.
+    if target.trim().is_empty() {
+        return Err(ActError::NotFound("empty target".into()));
+    }
     if let Ok(pid) = target.parse::<u32>() {
         let found: Vec<_> = snapshot
             .processes
@@ -206,13 +212,14 @@ pub fn tame<C: Clock>(
     seconds: u64,
     audit: &mut AuditLog,
     clock: &C,
+    config_dir: Option<PathBuf>,
 ) -> Result<(), ActError> {
     let process = snapshot
         .find_pid(pid)
         .ok_or_else(|| ActError::NotFound(pid.to_string()))?;
     let current = process.priority.value().unwrap_or(0);
     let start = process.id.start;
-    let dir = io::config_dir(None);
+    let dir = io::config_dir(config_dir);
     let wall = clock.now_wall();
     priority(snapshot, pid, level, audit, clock)?;
     audit.record(

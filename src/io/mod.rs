@@ -97,6 +97,17 @@ pub struct AuditLog {
     path: PathBuf,
 }
 
+/// Stable, non-secret correlation key for one audit record. Agents can match a
+/// control result to its log line without parsing the human-readable detail.
+pub fn audit_id(wall: i64, action: &str, pid: u32, start: i64) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in format!("{wall}|{action}|{pid}|{start}").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 impl AuditLog {
     pub fn new(dir: &Path) -> Self {
         Self {
@@ -132,7 +143,8 @@ impl AuditLog {
             fs::rename(&self.path, rotated)?;
         }
         let line = format!(
-            "{{\"t\":\"{}\",\"action\":{},\"pid\":{pid},\"start\":{start},\"result\":{},\"detail\":{}}}\n",
+            "{{\"id\":{},\"t\":\"{}\",\"action\":{},\"pid\":{pid},\"start\":{start},\"result\":{},\"detail\":{}}}\n",
+            json_string(&audit_id(wall, action, pid, start)),
             crate::time::format_utc(wall),
             json_string(action),
             json_string(result),

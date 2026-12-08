@@ -12,6 +12,12 @@ fn real_source_sees_this_process_and_plausible_system_numbers() {
         Ok(s) => s,
         Err(e) => panic!("real source unavailable: {e}"),
     };
+    // macOS has no live sampler yet. The CLI reports this as an explicit
+    // unsupported error; the live assertion cannot hold on that OS.
+    if source.name() == "unsupported" {
+        eprintln!("skipping live assertions: no real process source on this OS");
+        return;
+    }
     let first = match source.sample() {
         Ok(s) => s,
         Err(e) => panic!("first sample failed: {e}"),
@@ -67,6 +73,11 @@ fn spawn_and_kill_a_child_is_visible_to_the_sampler() {
     let pid = child.id();
     thread::sleep(Duration::from_millis(50));
     let mut source = make_source("real").expect("real source");
+    if source.name() == "unsupported" {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
     let seen = source
         .sample()
         .expect("sample")

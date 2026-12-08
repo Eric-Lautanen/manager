@@ -1,98 +1,141 @@
-# Files and formats (draft v0.1)
+# Files and formats (v0.1)
 
-All files are plain text with LF endings. Writes are atomic (temp in the same directory →
-flush/fsync → rename), with a brief retry on Windows if a scanner holds the target.
+All files are plain text with LF endings. Config and snapshot writes use a direct write;
+the append-only audit log is flushed and fsynced on every record.
 
 ## Config folder
 
 Resolution order: `--config-dir` override, `MANAGER_CONFIG_DIR`, a `manager.portable` marker
 beside the executable (config beside exe), then the OS default: `%APPDATA%\manager`,
 `$XDG_CONFIG_HOME/manager` (or `~/.config/manager`), `~/Library/Application Support/manager`.
+Every CLI command honours `--config-dir`, including `settings` and the `tame` restore record.
 
 | File | Purpose |
 |------|---------|
-| `manager.cfg` | `key = value` lines: refresh, cpu_convention, view, density, theme, columns, always_on_top, updater, redaction. Unknown keys are preserved. |
-| `keys.cfg` | `action = key` overrides; conflict detection on load; reset-to-defaults command. |
+| `manager.cfg` | `key = value` lines: `launch_at_login`, `start_minimized`, `refresh_ms`, `cpu_convention`, `sort_mode`, `only_my_processes`, `hide_system`, `theme`, `auto_update`. |
 | `alerts.cfg` | Threshold rules, one per line, e.g. `cpu.total > 90 for 30s`, `mem.available < 1g`. Off by default. |
-| `session.txt` | Window geometry, active tab, sort column/direction, visible columns, filter text, selection identity (pid + start time). |
-| `known.txt` | Glossary: common process name, expected path pattern, one-line description, source note. |
+| `session.txt` | Window geometry, active tab, sort column, filter text and selection identity. |
 | `audit.log` | Append-only action log (see below). |
 | `*.manager.json` | Saved snapshots (see below). |
 
 ## Snapshot format, version 1
 
 A hand-written, versioned JSON subset: objects, arrays, strings, numbers, booleans and `null`.
-Parsers ignore unknown fields so a newer snapshot opens in an older app with its extra columns
-labelled. Strings are UTF-8 with JSON escapes; numbers are finite decimals or integers.
+Strings are UTF-8 with JSON escapes; numbers are finite decimals or integers. A metric is
+`{"v": <number|string|bool>}` or `{"u": "<Reason>"}`; `v` and `u` are mutually exclusive.
+Reason strings match `docs/METRICS.md` (`unavailable`, `not yet sampled`, `access denied`, ...).
 
 ```json
 {
   "version": 1,
-  "taken_at": "2026-12-07T12:00:00Z",
-  "host": "laptop",
-  "os": "windows",
-  "capabilities": ["cpu", "memory", "disk", "network"],
-  "system": {
-    "cpu_total": {"v": 23.5},
-    "cpu_per_core": [{"v": 10.0}, {"u": "NotSupported"}],
-    "mem_total": {"v": 17179869184},
-    "mem_available": {"v": 6442450944},
-    "memory_health": {"v": "normal", "source": "commit+available"}
-  },
+  "taken_at": "2026-12-08T15:48:46Z",
+  "host": "local",
+  "capabilities": ["CpuTotal", "CpuPerCore", "Memory", "Disk", "Network", "Connections", "CommandLine", "Owner"],
+  "cpu_total": {"v": 23.5},
+  "cpu_user": {"v": 10.2},
+  "cpu_kernel": {"v": 4.1},
+  "cpu_idle": {"v": 85.0},
+  "cpu_irq": {"v": 0.5},
+  "cores": [{"usage": {"v": 10.0}, "frequency": {"v": 2400}, "kind": "performance"}],
+  "mem_total": {"v": 17179869184},
+  "mem_used": {"v": 8589935616},
+  "mem_available": {"v": 8589934592},
+  "mem_cached": {"v": 2147483648},
+  "swap_used": {"v": 0},
+  "health": "normal",
+  "health_source": "fake:mem_available",
+  "disk_read": {"u": "not yet sampled"},
+  "disk_write": {"u": "not yet sampled"},
+  "net_rx": {"u": "not yet sampled"},
+  "net_tx": {"u": "not yet sampled"},
+  "process_count": {"v": 4},
+  "thread_count": {"v": 32},
+  "uptime": {"v": 86400},
+  "load_avg": [0.5, 0.6, 0.7],
   "processes": [
     {
-      "id": {"pid": 1234, "start": 1765123200000},
-      "parent_pid": 1,
+      "pid": 1234,
+      "start": 1765123200000,
       "name": "chrome.exe",
+      "state": "running",
+      "parent_pid": 1,
       "path": {"v": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"},
-      "cmdline": {"u": "Redacted"},
-      "user": {"u": "AccessDenied"},
+      "cmdline": {"u": "unavailable"},
+      "user": {"u": "access denied"},
       "cpu_pct": {"v": 4.2},
       "cpu_time": {"v": 123.45},
-      "mem": {"v": 54321920},
       "threads": {"v": 17},
-      "status": {"v": "running"},
-      "start": {"v": 1765123200000},
-      "app_family": {"v": "Chrome"}
+      "handles": {"v": 240},
+      "priority": {"v": 8},
+      "mem": {"v": 54321920},
+      "mem_virtual": {"v": 201326592},
+      "disk_read": {"u": "not yet sampled"},
+      "disk_write": {"u": "not yet sampled"},
+      "age_secs": {"v": 3600},
+      "app_family": "Chrome",
+      "is_protected": {"v": false},
+      "is_critical": {"v": false},
+      "is_elevated": {"v": false}
     }
   ],
   "exited": [],
   "churn": 0,
-  "ledger": {
-    "busy": {"v": 35.0},
-    "attributed": {"v": 31.0},
-    "unattributed": {"v": 4.0}
-  }
+  "own_tick_us": 73,
+  "ledger_busy": {"v": 35.0},
+  "ledger_attributed": {"v": 31.0},
+  "ledger_unattributed": {"v": 4.0},
+  "history": [{"cpu": {"v": 30.0}, "mem": {"v": 8589934592}, "disk": {"u": "not yet sampled"}, "net": {"u": "not yet sampled"}}],
+  "startup": [],
+  "services": [],
+  "connections": [{"pid": 1234, "port": 443, "remote": "93.184.216.34:443", "state": "established", "protocol": "tcp"}]
 }
 ```
 
 Rules:
 
-- A metric is `{"v": <number|string|bool>}` or `{"u": "<Reason>"}`. `v` and `u` are mutually
-  exclusive. Reason strings match `docs/METRICS.md`.
-- `command_line`, environment blocks and other sensitive fields are **omitted or `{"u":"Redacted"}`**
-  by default on save and export. `--no-redact` is an explicit opt-in and prints a warning.
-- Boolean flags for protected/critical/elevated use `{"v": true|false}` or `{"u": ...}`.
-- `version` must be checked on open; an unknown newer version is opened read-only with a warning.
-- Unknown fields are kept in memory and re-emitted on save so a round trip does not destroy data
-  written by a newer version.
-- Snapshot files may be opened on another OS: columns the viewing OS lacks stay labelled with
-  their stored values and are never silently converted.
+- `pid` and `start` live directly on each process; `start` is a Windows-style start tick.
+- A metric is `{"v": ...}` or `{"u": "Reason"}`; agents should treat `u` as "no value", not a string value.
+- Command lines and paths are redacted by default on `snapshot save` and `info`; `--no-redact`
+  is an explicit opt-in and prints a warning. Unless redacted, all process strings are sanitized
+  (no control characters, bidi overrides or terminal escapes) and length-bounded.
+- `version` must be checked on open. Unknown fields in a snapshot are ignored on load and are
+  not re-emitted; a round trip through this version is lossy for newer fields.
+- Inputs are bounded: JSON nesting is limited to 64 levels and snapshot files to 16 MiB.
+- Snapshot files may be opened on another OS: the capabilities list says what the writer knew.
 
 ## Exports
 
 CSV (neutralise cells starting with `=`, `+`, `-`, `@`), JSON (same schema as a snapshot),
-Markdown table, and a plain-text indented process tree. Every export honours redaction defaults.
+Markdown table, and a plain-text indented process tree. `export csv|md|tree` honours `--top`,
+`--sort` and `--filter`; `export json` exports the whole snapshot. Every export honours the
+redaction defaults.
 
 ## Audit log
 
 Newline-delimited JSON objects, one per action, appended atomically:
 
 ```json
-{"t":"2026-12-07T12:00:00Z","action":"kill","pid":1234,"start":1765123200000,"result":"ok","detail":"SIGTERM"}
+{"id":"5f8d3f8214cb7ab4","t":"2026-12-08T15:48:46Z","action":"kill","pid":1234,"start":1765123200000,"result":"ok","detail":"SIGTERM"}
 ```
 
+- `id` is a stable hash of `(t, action, pid, start)` so control results can be correlated
+  without parsing `detail`.
 - Capped at ~500 KiB; on rotation rename to `audit.1.log` (one backup), then start fresh.
-- Contains **no command lines, environment blocks or full paths by default**.
-- Readable by the CLI (`manager audit [--json]`) so agents can see exactly what happened.
+- Contains **no command lines, environment blocks or full paths**.
+- Readable by the CLI (`manager audit [--json] [--tail N]`) so agents can see exactly what happened.
+- Dry runs are logged with actions like `kill:dry-run` and `result: "dry-run"`.
 - Failed actions are logged too, with the OS error as `result`.
+
+## CLI contract
+
+`manager schema` emits the authoritative machine-readable command/error contract. In brief:
+
+- All read commands support `--json`; `list` also supports `--csv`. Machine output goes to
+  stdout; errors go to stderr and are JSON objects when `--json` is in effect.
+- Global options work before or after the command; `--` ends option parsing; `--flag=value`
+  is accepted for value flags.
+- Exit codes: `0` ok, `1` internal, `2` usage, `3` not found, `4` unsupported/denied,
+  `5` action refused, `6` config/audit I/O.
+- Unavailable values are `{"u":"Reason"}` in JSON and `unavailable` in CSV.
+- Every control action supports `--dry-run` and, with `--json`, returns an object with
+  `action`, `pid`, `start`, `result`, `dry_run` and `audit_id`.

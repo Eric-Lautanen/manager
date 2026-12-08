@@ -69,14 +69,14 @@ pub fn current_user() -> String {
         .unwrap_or_default()
 }
 
-fn path() -> PathBuf {
-    io::config_dir(None).join("manager.cfg")
-}
-
 impl Settings {
     pub fn load() -> Self {
+        Self::load_in(None)
+    }
+
+    pub fn load_in(dir: Option<PathBuf>) -> Self {
         let mut s = Self::default();
-        let Ok(text) = fs::read_to_string(path()) else {
+        let Ok(text) = fs::read_to_string(io::config_dir(dir).join("manager.cfg")) else {
             return s;
         };
         for line in text.lines() {
@@ -136,7 +136,11 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let config = path();
+        self.save_in(None)
+    }
+
+    pub fn save_in(&self, dir: Option<PathBuf>) -> std::io::Result<()> {
+        let config = io::config_dir(dir).join("manager.cfg");
         let dir = config.parent().unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(dir)?;
         let mut text = format!(
@@ -165,7 +169,7 @@ impl Settings {
         for (key, value) in &self.unknown {
             text.push_str(&format!("{key} = {value}\n"));
         }
-        fs::write(path(), text)
+        fs::write(config, text)
     }
 
     /// Apply a `key=value` change in memory. The caller decides when to save.

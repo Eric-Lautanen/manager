@@ -39,10 +39,30 @@ manager settings start_minimized=true
 manager --render view=processes theme=dark source=fake:steady size=320x180 out.ppm
 ```
 
-`list`, `info`, `stats` and `why` sample twice ~300 ms apart so CPU percentages have a real
-delta. `--source fake:scenario` gives a scripted deterministic machine for tests and screenshots;
-`manager scenarios` lists the scenarios. `--json` and `--csv` are safe for agents and scripts
-(with spreadsheet formula prefixes neutralised).
+### CLI for agents
+
+Every read command supports `--json` (`list` also `--csv`). Global options work before or
+after the command, `--flag=value` is accepted, and `--` ends option parsing. Machine output
+goes to stdout; errors go to stderr as JSON when `--json` is set, with distinct exit codes
+(`0` ok, `1` internal, `2` usage, `3` not found, `4` unsupported/denied, `5` refused, `6` I/O).
+`manager schema` prints the authoritative command and error contract.
+
+```sh
+manager list --json --top 20            # stable, escaped, bounded rows
+manager info <pid> --json               # path/cmdline redacted; add --no-redact to opt in
+manager stats --json --history 10
+manager audit --json --tail 20          # NDJSON log as a JSON array
+manager kill <pid> --dry-run --json     # no OS change; returns an audit_id
+manager --source=fake:steady --fake-clock=1765123200 list --json
+```
+
+`--source fake:scenario` plus `--fake-clock` gives byte-stable scripted data for tests and
+screenshots; `manager scenarios --json` lists the scenarios and `manager capabilities --json`
+reports what the current source can see. All control actions support `--dry-run`. Unavailable
+values are `{"u":"Reason"}` in JSON. Process-supplied text is sanitized and length-bounded, and
+`--config-dir` makes scripts hermetic. Full details: [docs/FORMAT.md](docs/FORMAT.md).
+
+Note: one-shot commands sample twice ~300 ms apart so CPU percentages have a real delta.
 
 ![manager window](screenshots/manager-window.png)
 

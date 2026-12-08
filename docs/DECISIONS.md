@@ -480,6 +480,40 @@ halation guard keeping dark body text in the 7–13:1 band.
 white/grey. That is intentional (halation), not a loss of contrast — both still exceed AA with
 headroom, and the accent carries emphasis instead of the text brightness.
 
+## 2026-12-08 — CLI contract for agents
+
+The CLI had safe encoders and a deterministic fake source, but its contract was inconsistent:
+global flags were silently ignored after the subcommand, every error was plain text with exit
+code 1, only `list`/`info`/`stats` had JSON, and `--dry-run` was only honoured by `kill`.
+This mattered because agents are a first-class consumer (AGENTS.md §1).
+
+**Decisions**
+- **Flags are position-independent.** Recognised global flags are parsed anywhere, `--flag=value`
+  is accepted (agents build argv programmatically), and `--` ends option parsing. Unknown flags
+  and missing values are usage errors rather than being appended as command arguments.
+- **Typed errors with stable exit codes.** `0` ok, `1` internal, `2` usage, `3` not found,
+  `4` unsupported/denied, `5` refused, `6` config/audit I/O. With `--json`, errors are JSON
+  objects on stderr with `code`, `kind` and `message`; stdout stays empty on failure.
+- **JSON everywhere.** Every read command has a documented JSON shape; `manager schema` emits the
+  contract so agents need not scrape `--help`. Unavailable values are always `{"u":"Reason"}`
+  in JSON (CSV uses `unavailable`).
+- **Actions are safe by default.** All control actions accept `--dry-run`, which logs
+  `*:dry-run` and never calls the OS. `--json` results include a stable FNV-1a `audit_id`
+  derived from `(t, action, pid, start)`, matching a new `id` field in the audit log. An empty
+  name target is rejected, closing a mass-kill path through `--all`/`--tree`.
+- **Redaction is the default for `info`.** Paths and command lines require explicit
+  `--no-redact` (with a warning), matching snapshot/export behaviour. All process strings are
+  sanitized and bounded; snapshot inputs are capped at 16 MiB and JSON nesting at 64 levels.
+- **`--config-dir` is hermetic.** `settings` and `tame`'s delayed restore now honour it, so an
+  agent script cannot accidentally write the user's real config.
+- **Unsupported sources fail loudly.** On macOS (no live sampler yet) commands return exit 4
+  with an actionable message instead of an empty successful list. Live tests skip their
+  assertions there rather than failing by construction.
+
+**Trade-off:** `export json` still exports the whole snapshot (ignoring `--top`/`--sort`), since
+that is what a snapshot consumer expects; `export csv|md|tree` apply the filters. This is
+documented rather than silently changing the JSON shape.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

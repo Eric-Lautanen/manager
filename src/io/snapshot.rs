@@ -636,7 +636,17 @@ pub fn save(path: &Path, snapshot: &Snapshot, redact: bool) -> Result<(), String
     fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())
 }
 
+/// Snapshots are our own output, but may come from an untrusted path. Bound the
+/// input before parsing so a hostile file cannot exhaust memory or the stack.
+const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn load(path: &Path) -> Result<Snapshot, String> {
+    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "snapshot is {size} bytes, larger than the {MAX_SNAPSHOT_BYTES}-byte limit"
+        ));
+    }
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let value = json::parse(&text)?;
     from_value(&value)

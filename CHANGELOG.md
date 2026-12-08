@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — agent-facing CLI contract
+
+- Global options (`--json`, `--csv`, `--source`, `--config-dir`, `--top`, `--sort`, `--filter`,
+  `--fake-clock`, `--no-redact`) now work before or after the command; `--flag=value` and `--`
+  are accepted. Unknown flags and missing values are usage errors instead of being ignored.
+- Distinct exit codes: `0` ok, `1` internal, `2` usage, `3` not found, `4` unsupported/denied,
+  `5` refused, `6` config/audit I/O. Errors are JSON objects on stderr with `--json`.
+- Every read command now has a real JSON mode: `why`, `slow`, `port`, `alerts`, `settings`,
+  `--diagnose`, `scenarios`, `capabilities`, `audit --tail` and `snapshot list`. Added
+  `capabilities`, `schema` and `snapshot list/show` commands.
+- `info` redacts path and command line by default (`--no-redact` opts in with a warning) and
+  all process-supplied text is sanitized and length-bounded. JSON nesting is capped at 64 levels
+  and snapshot files at 16 MiB.
+- Control actions (`kill`, `suspend`, `resume`, `priority`, `tame`) now all support `--dry-run`
+  and, with `--json`, emit structured results with a stable `audit_id` matching the audit log.
+  Dry runs are logged as `*:dry-run` and never change the OS. An empty target can no longer
+  match every process with `--all`/`--tree`.
+- `--config-dir` is honoured by `settings` and by `tame`'s delayed restore. An unsupported OS
+  source is now an explicit exit-4 error instead of a "success" with zero processes.
+- Added `tests/cli.rs` contract tests (13 cases) covering flags, exit codes, JSON validity for
+  every read command, redaction, dry runs, config isolation and parser bounds. Live tests skip
+  live assertions where the source is unsupported (macOS).
+- Documented the real CLI contract in `docs/FORMAT.md` and `README.md`.
+
 ## Unreleased — theme contrast
 
 - Medium is now a standard GitHub Dark Dimmed palette (canvas `#22272E`, raised `#2D333B`,
