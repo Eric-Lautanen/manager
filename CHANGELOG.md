@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — performance and code quality pass
+
+- Footer buttons are now plain text like the title-bar tabs: no borders or boxes at rest,
+  a quiet tab-style fill on hover, and the active tab's accent underline while a popup is open.
+  Labels are ASCII-only so golden renders cannot depend on OS fallback fonts.
+- Cached the process row count so the 25 Hz heartbeat no longer rebuilds every `RowView`
+  (and its Strings); `paint_rows` no longer builds the row model twice per frame.
+- Connections summary counts are computed in one pass; the shared list table and Connections
+  painter no longer re-derive geometry (Users no longer groups the snapshot twice a frame).
+- Smoothing and lazy-leader evaluation now run once per adopted sample, not every 40 ms —
+  the 65/35 EMA finally means 65/35 per sample.
+- Auto-theme OS polling throttled to at most once per second (was ~50 registry reads/sec).
+- Fixed the F5 refresh race: the UI thread no longer drains the sampler's flag, and the worker
+  produces exactly one sample per wake-up instead of two.
+- Program icons are now borrowed from a bounded (256-entry) cache instead of cloning a 16 KB
+  bitmap per visible row per frame; fixed a GDI bitmap leak on mask-only icons and added
+  compile-time layout asserts for the Win32 GDI structs.
+- `TOKEN_USER` is read through a typed `#[repr(C)]` struct (portable to 32-bit) with the
+  returned length validated; CLI option parsing no longer has an `unreachable!()` panic.
+- Untrusted command lines/paths are sanitised at the UI boundary; reduced-motion preference
+  is now wired into `ScrollState`.
+- Added a release-build 5,000-process frame-time test against the 60 fps budget, plus four
+  regression tests (refresh flag, row-count cache, smoothing cadence, ASCII footer labels).
+  Measured frame time improved from ~3.8 ms to ~2.7 ms in release.
+
 ## Unreleased — layout polish
 
 - Confirm dialog: fixed the "IRREVERSIBLE" badge overlapping the pid line, corrected

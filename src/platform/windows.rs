@@ -874,6 +874,16 @@ mod ffi {
 }
 use ffi::*;
 
+// The GDI structs are passed by pointer with their sizeof as a Win32 argument;
+// a layout drift here would corrupt memory. Pin them on 64-bit targets.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Bitmap>() == 32);
+    assert!(std::mem::size_of::<BitmapInfoHeader>() == 40);
+    assert!(std::mem::size_of::<BitmapInfo>() == 44);
+    assert!(std::mem::size_of::<IconInfo>() == 32);
+};
+
 /// The main window, published once it exists. `update::win_dialog` owns its
 /// update prompt to it — an ownerless message box can open behind the app's own
 /// window, which is how a user ends up reporting "no update dialogue".
@@ -1408,61 +1418,64 @@ pub fn process_icon(path: &str) -> Option<(usize, usize, Vec<u32>)> {
     const MAX_DIM: usize = 64;
     let file = wide(path);
     let mut icon: Handle = null_mut();
-    // SAFETY: every handle is obtained from a documented Win32 call, checked
-    // for null, and released exactly once on every path. GetDIBits writes into
-    // a Vec sized from GetObjectW's reported dimensions, with a negative
-    // biHeight so rows come back top-down. No COM, no shell namespace, no
-    // command string — the path is passed as its own argument.
+    // SAFETY: handles come from documented Win32 calls; GetDIBits writes into
+    // a Vec sized from GetObjectW's reported dimensions with a negative
+    // biHeight (top-down). GetIconInfo creates TWO bitmaps that the caller owns
+    // even when hbmColor is null (mask-only icons), so every exit path below
+    // falls through to the single cleanup at the end. No COM, no shell
+    // namespace, no command string — the path is its own argument.
     unsafe {
         if extract_icon_ex_w(file.as_ptr(), 0, null_mut(), &mut icon, 1) == 0 || icon.is_null() {
             return None;
         }
         let mut info: IconInfo = mem::zeroed();
-        if get_icon_info(icon, &mut info) == 0 || info.hbm_color.is_null() {
-            destroy_icon(icon);
-            return None;
-        }
-        let mut bitmap: Bitmap = mem::zeroed();
-        let got = get_object_w(
-            info.hbm_color,
-            std::mem::size_of::<Bitmap>() as i32,
-            &mut bitmap as *mut Bitmap as *mut c_void,
-        );
-        let (w, h) = (bitmap.bm_width as usize, bitmap.bm_height as usize);
-        let usable = got != 0 && w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM;
-        let mut pixels = Vec::new();
-        let mut alpha = false;
-        if usable {
-            let dc = get_dc(null_mut());
-            let mut bmi: BitmapInfo = mem::zeroed();
-            bmi.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
-            bmi.header.width = w as i32;
-            bmi.header.height = -(h as i32);
-            bmi.header.planes = 1;
-            bmi.header.bit_count = 32;
-            bmi.header.compression = BI_RGB;
-            pixels = vec![0u32; w * h];
-            let ok = get_dibits(
-                dc,
+        let mut result: Option<(usize, usize, Vec<u32>)> = None;
+        if get_icon_info(icon, &mut info) != 0 && !info.hbm_color.is_null() {
+            let mut bitmap: Bitmap = mem::zeroed();
+            let got = get_object_w(
                 info.hbm_color,
-                0,
-                h as u32,
-                pixels.as_mut_ptr() as *mut c_void,
-                &mut bmi,
-                DIB_RGB_COLORS,
+                std::mem::size_of::<Bitmap>() as i32,
+                &mut bitmap as *mut Bitmap as *mut c_void,
             );
-            alpha = ok != 0 && pixels.iter().any(|c| (*c >> 24) != 0);
-            release_dc(null_mut(), dc);
+            let (w, h) = (bitmap.bm_width as usize, bitmap.bm_height as usize);
+            let usable = got != 0 && w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM;
+            if usable {
+                let dc = get_dc(null_mut());
+                if !dc.is_null() {
+                    let mut bmi: BitmapInfo = mem::zeroed();
+                    bmi.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+                    bmi.header.width = w as i32;
+                    bmi.header.height = -(h as i32);
+                    bmi.header.planes = 1;
+                    bmi.header.bit_count = 32;
+                    bmi.header.compression = BI_RGB;
+                    let mut pixels = vec![0u32; w * h];
+                    let ok = get_dibits(
+                        dc,
+                        info.hbm_color,
+                        0,
+                        h as u32,
+                        pixels.as_mut_ptr() as *mut c_void,
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    let alpha = ok != 0 && pixels.iter().any(|c| (*c >> 24) != 0);
+                    release_dc(null_mut(), dc);
+                    if alpha {
+                        result = Some((w, h, pixels));
+                    }
+                }
+            }
         }
-        delete_object(info.hbm_color);
+        // Single cleanup path: zeroed `info` means no-op on failure.
+        if !info.hbm_color.is_null() {
+            delete_object(info.hbm_color);
+        }
         if !info.hbm_mask.is_null() {
             delete_object(info.hbm_mask);
         }
         destroy_icon(icon);
-        if !usable || !alpha {
-            return None;
-        }
-        Some((w, h, pixels))
+        result
     }
 }
 

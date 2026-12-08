@@ -101,6 +101,15 @@ extern "system" {
 }
 
 /// Resolve the token's account name and whether it is a full elevated token.
+/// `TOKEN_USER` as Win32 lays it out: a SID pointer into the same buffer plus
+/// attributes. Using a typed struct instead of `buffer[0] as usize` keeps this
+/// correct on 32-bit targets too.
+#[repr(C)]
+struct TokenUser {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
 /// `Capability::Owner` is advertised by this source, so leaving `user`
 /// unavailable made "Only my processes" hide everything on Windows.
 fn owner_and_elevation(handle: *mut c_void) -> (Metric<String>, Metric<bool>) {
@@ -111,9 +120,9 @@ fn owner_and_elevation(handle: *mut c_void) -> (Metric<String>, Metric<bool>) {
     let no_elevation: Metric<bool> = Metric::Unavailable(Unavailable::AccessDenied);
     let mut token: *mut c_void = std::ptr::null_mut();
     // SAFETY: `handle` is a live PROCESS_QUERY_LIMITED_INFORMATION handle.
-    // GetTokenInformation writes into aligned u64/qword buffers whose sizes are
-    // passed explicitly; the SID pointer it returns points inside that buffer
-    // and is only read while the buffer is alive.
+    // GetTokenInformation writes into an 8-byte-aligned u64 buffer; TOKEN_USER
+    // is read through a typed pointer only after `returned` confirms the header
+    // was written, and the SID pointer stays inside the live buffer.
     unsafe {
         if open_process_token(handle, TOKEN_QUERY, &mut token) == 0 {
             return (no_owner, no_elevation);
@@ -128,8 +137,17 @@ fn owner_and_elevation(handle: *mut c_void) -> (Metric<String>, Metric<bool>) {
             (buffer.len() * 8) as u32,
             &mut returned,
         ) != 0
+            && returned as usize >= std::mem::size_of::<TokenUser>()
         {
-            let sid = buffer[0] as usize as *mut c_void;
+            let user = &*(buffer.as_ptr() as *const TokenUser);
+            let sid = user.sid;
+            if sid.is_null() {
+                CloseHandle(token);
+                return (
+                    Metric::Unavailable(Unavailable::AccessDenied),
+                    Metric::Unavailable(Unavailable::AccessDenied),
+                );
+            }
             let mut name = [0u16; 256];
             let mut name_len = name.len() as u32;
             let mut domain = [0u16; 256];

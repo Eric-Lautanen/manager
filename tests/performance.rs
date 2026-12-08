@@ -43,3 +43,33 @@ fn five_thousand_processes_stay_within_the_sample_budget() {
     println!("{per_tick} ms per tick with 5,000 processes");
     assert!(per_tick < 100, "sampler is too slow: {per_tick} ms/tick");
 }
+
+/// ROADMAP section 3 asks for 2,000+ processes scrolling at 60 fps. Measure a
+/// full immediate-mode paint of the 5,000-process fake machine and keep a
+/// generous 16 ms ceiling (it is ignored by default, like the soak above, so
+/// slow CI machines do not turn a measurement into a flaky failure).
+#[test]
+#[ignore = "long render with 5,000 fake processes"]
+fn five_thousand_processes_render_within_the_frame_budget() {
+    use manager::app::App;
+    use manager::gfx::canvas::Canvas;
+    use manager::platform::Handler;
+    use manager::sys::make_source;
+
+    let snapshot = make_source("fake:big").unwrap().sample().unwrap();
+    assert!(snapshot.processes.len() >= 5_000);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(snapshot.clone());
+    let mut app = App::new(snapshot, Vec::new(), rx, "fake:big".into());
+    let mut canvas = Canvas::new(1280, 720);
+    let started = Instant::now();
+    for _ in 0..30 {
+        app.paint(&mut canvas);
+    }
+    let per_frame_us = started.elapsed().as_micros() / 30;
+    println!("{per_frame_us} µs per frame with 5,000 processes");
+    assert!(
+        per_frame_us < 16_000,
+        "frame budget exceeded: {per_frame_us} µs/frame (60 fps needs < 16,667)"
+    );
+}

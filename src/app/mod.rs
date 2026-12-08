@@ -217,7 +217,7 @@ struct PendingKill {
 }
 
 const MENU_ITEM_H: f32 = 28.0;
-const FOOTER_LABELS: [&str; 4] = ["? Help", "i About", "◐ Theme", "⚙ Settings"];
+const FOOTER_LABELS: [&str; 4] = ["Help", "About", "Theme", "Settings"];
 
 /// `caption -> (key, description)`. Two columns: the first two sections on
 /// the left, ACTIONS on the right.
@@ -441,6 +441,16 @@ pub struct App {
     hover_confirm: Option<usize>,
     /// Short-lived message (text, heartbeats left) shown as a toast.
     notice: Option<(String, u32)>,
+    /// Row count from the last `rows()` build. `sync_scroll_metrics` runs on
+    /// every heartbeat; rebuilding the whole row model 25x/sec just to read a
+    /// length was the largest avoidable cost on the UI thread.
+    row_count: std::cell::Cell<usize>,
+    /// Wall-clock second of the last auto-theme OS check. Polling the registry
+    /// on every 40 ms heartbeat was ~50 OS calls/sec for a value that changes
+    /// only when the user flips the OS theme (also delivered as an event).
+    last_theme_check: i64,
+    /// Cap on cached program icons; a long-running monitor sees process churn.
+    icon_cache_max: usize,
     /// Headless renders must not consult OS emoji fonts (golden determinism).
     headless: bool,
     /// Real Windows program icons, keyed by image path. `None` means "looked
@@ -511,6 +521,8 @@ impl App {
             3 => SortKey::Pid,
             _ => SortKey::Cpu,
         };
+        // Read before `snapshot` is moved into the struct.
+        let initial_row_count = snapshot.processes.len();
         Self {
             fonts: FontSystem::load_embedded(),
             last_font_trim: 0,
@@ -548,7 +560,10 @@ impl App {
             paused: false,
             ctrl_held: false,
             hover_list: false,
-            scroll: crate::ui::scroll::ScrollState::default(),
+            scroll: crate::ui::scroll::ScrollState {
+                reduce_motion: platform::prefers_reduced_motion(),
+                ..crate::ui::scroll::ScrollState::default()
+            },
             scroll_drag: false,
             width: 1280.0,
             height: 720.0,
@@ -570,6 +585,9 @@ impl App {
             hover_close: false,
             hover_confirm: None,
             notice: None,
+            row_count: std::cell::Cell::new(initial_row_count),
+            last_theme_check: 0,
+            icon_cache_max: 256,
             headless: false,
             icon_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             mouse_x: 0.0,
@@ -764,6 +782,7 @@ impl App {
                 }
             }
         }
+        self.row_count.set(rows.len());
         rows
     }
 
@@ -918,7 +937,7 @@ impl App {
     fn list_geometry(&self) -> (f32, f32, usize) {
         let s = self.scale;
         match self.tab {
-            Tab::Processes => (ROW_Y * s, ROW_H * s, self.rows().len()),
+            Tab::Processes => (ROW_Y * s, ROW_H * s, self.row_count.get()),
             Tab::Connections => (
                 LIST_ROW_Y * s,
                 LIST_ROW_H * s,
@@ -962,6 +981,9 @@ impl App {
     }
 
     fn paint_scrollbar(&self, canvas: &mut Canvas, top: f32) {
+        if self.scroll.max() <= 0.0 {
+            return;
+        }
         let s = self.scale;
         let track_x = self.width - 7.0 * s;
         let track_h = (self.height - FOOTER_H * s - top).max(0.0);
@@ -1006,12 +1028,8 @@ impl App {
             host.minimize();
             self.minimized_once = true;
         }
-        if self
-            .refresh
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            // The sampler worker checks this flag; nothing to do on this thread.
-        }
+        // `refresh` belongs to the sampler worker. Draining it here (as the old
+        // code did) meant F5 was always cleared before the worker woke up.
         let mut latest = None;
         while let Ok(snap) = self.receiver.try_recv() {
             latest = Some(snap);
@@ -1021,10 +1039,12 @@ impl App {
         if let Some(snap) = latest {
             self.pending_snapshot = Some(snap);
         }
+        let mut adopted = false;
         if !self.paused && !self.hover_list && !self.ctrl_held && self.menu.is_none() {
             if let Some(snap) = self.pending_snapshot.take() {
                 self.snapshot = snap;
                 changed = true;
+                adopted = true;
             }
         }
         if self
@@ -1036,22 +1056,32 @@ impl App {
             self.fonts.trim();
             self.last_font_trim = self.snapshot.taken_at_wall;
         }
-        self.update_smoothing();
-        self.update_leader();
+        // Smoothing is a per-sample EMA (65/35), not a per-frame one. Running
+        // it on every 40 ms heartbeat converged ~12x too fast and rebuilt two
+        // O(N) collections each time. update_leader() also rebuilds rows().
+        if adopted {
+            self.update_smoothing();
+            self.update_leader();
+        }
         if !self.alert_rules.is_empty() {
             let fired =
                 crate::alert::evaluate(&self.snapshot, &self.alert_rules, &mut self.alert_state);
             self.alerts_fired = fired.into_iter().map(|f| f.message).collect();
             changed |= !self.alerts_fired.is_empty();
         }
-        if self.theme_auto && platform::system_prefers_dark() != (self.theme.bg == Theme::dark().bg)
+        if self.theme_auto
+            && self
+                .snapshot
+                .taken_at_wall
+                .saturating_sub(self.last_theme_check)
+                >= 1
         {
-            self.theme = if platform::system_prefers_dark() {
-                Theme::dark()
-            } else {
-                Theme::light()
-            };
-            changed = true;
+            self.last_theme_check = self.snapshot.taken_at_wall;
+            let dark = platform::system_prefers_dark();
+            if dark != (self.theme.bg == Theme::dark().bg) {
+                self.theme = if dark { Theme::dark() } else { Theme::light() };
+                changed = true;
+            }
         }
         if changed {
             host.request_redraw();
@@ -1710,7 +1740,6 @@ impl App {
             Metric::Value(value) => value.to_ascii_lowercase(),
             Metric::Unavailable(_) => String::new(),
         };
-        let hay = format!("{name} {path}");
         let initial = p
             .display_name()
             .chars()
@@ -1747,7 +1776,7 @@ impl App {
             || name.contains("system")
             || name.contains("service")
             || name.contains("windows")
-            || hay.contains("\\windows\\system32")
+            || path.contains("\\windows\\system32")
         {
             ("⚙️", 'S', 3)
         } else if name.contains("manager") {
@@ -1766,7 +1795,11 @@ impl App {
 
     fn paint_rows(&self, canvas: &mut Canvas) {
         let rows = self.rows();
-        let (top, row_h, len) = self.list_geometry();
+        // paint_rows is Processes-only, so its geometry is constant. Calling
+        // list_geometry() here rebuilt the whole row model a second time per frame.
+        let top = ROW_Y * self.scale;
+        let row_h = ROW_H * self.scale;
+        let len = rows.len();
         let visible = ((self.height - FOOTER_H * self.scale - top) / row_h).ceil() as usize + 1;
         let first = (self.scroll.offset / row_h) as usize;
         let clip_h = (self.height - FOOTER_H * self.scale - top).max(0.0);
@@ -1839,20 +1872,26 @@ impl App {
             }
             let badge_x = name_x + 2.0 * self.scale + indent;
             let badge_y = y + (row_h - badge_d) / 2.0;
+            let icon_path: Option<&str> = match &p.path {
+                Metric::Value(path) => Some(path.as_str()),
+                Metric::Unavailable(_) => None,
+            };
+            if !self.headless {
+                if let Some(path) = icon_path {
+                    let mut cache = self.icon_cache.borrow_mut();
+                    if !cache.contains_key(path) {
+                        if cache.len() >= self.icon_cache_max {
+                            cache.clear();
+                        }
+                        cache.insert(path.to_owned(), crate::platform::process_icon(path));
+                    }
+                }
+            }
+            let cache = self.icon_cache.borrow();
             let icon = if self.headless {
                 None
             } else {
-                match &p.path {
-                    Metric::Value(path) => {
-                        if !self.icon_cache.borrow().contains_key(path) {
-                            let found = crate::platform::process_icon(path);
-                            self.icon_cache.borrow_mut().insert(path.clone(), found);
-                        }
-                        let cache = self.icon_cache.borrow();
-                        cache.get(path).and_then(|entry| entry.as_ref()).cloned()
-                    }
-                    Metric::Unavailable(_) => None,
-                }
+                icon_path.and_then(|path| cache.get(path).and_then(|entry| entry.as_ref()))
             };
             if let Some((iw, ih, pixels)) = icon {
                 let size = 16.0 * self.scale;
@@ -1863,9 +1902,9 @@ impl App {
                         size,
                         size,
                     ),
-                    iw,
-                    ih,
-                    &pixels,
+                    *iw,
+                    *ih,
+                    pixels,
                 );
             } else {
                 let (emoji, initial, tone_index) = Self::process_avatar(p);
@@ -1960,9 +1999,12 @@ impl App {
                 x += w;
             }
             let text = match &p.cmdline {
-                Metric::Value(line) => line.clone(),
+                Metric::Value(line) => crate::model::sanitize(line, 4096),
                 Metric::Unavailable(_) => match &p.path {
-                    Metric::Value(path) => format!("{path} (command line unavailable)"),
+                    Metric::Value(path) => format!(
+                        "{} (command line unavailable)",
+                        crate::model::sanitize(path, 4096)
+                    ),
                     Metric::Unavailable(_) => "—".into(),
                 },
             };
@@ -2346,54 +2388,42 @@ impl App {
                 3 => self.show_settings,
                 _ => false,
             };
-            let accent = self.theme.accent;
             let s = self.scale;
-            let border = 1.0 * s;
-            canvas.fill_rounded_rect(
-                *r,
-                6.0 * s,
-                if active {
-                    accent
-                } else if hovered {
-                    Color::rgba(accent.r, accent.g, accent.b, 46)
-                } else {
-                    self.theme.bg
-                },
-            );
-            // Thin theme-coloured border reads as a real control on all three
-            // themes instead of a flat translucent blob.
-            let edge = if active || hovered {
-                accent
-            } else {
-                self.theme.rule
-            };
-            canvas.fill_rect(Rect::new(r.x, r.y, r.w, border), edge);
-            canvas.fill_rect(Rect::new(r.x, r.bottom() - border, r.w, border), edge);
-            canvas.fill_rect(Rect::new(r.x, r.y, border, r.h), edge);
-            canvas.fill_rect(Rect::new(r.right() - border, r.y, border, r.h), edge);
-            if !active {
-                canvas.fill_rounded_rect(
-                    Rect::new(r.x + 7.0 * s, r.y + (r.h - 4.0 * s) / 2.0, 4.0 * s, 4.0 * s),
-                    2.0 * s,
-                    Color::rgba(accent.r, accent.g, accent.b, 170),
+            // Match the title-bar tabs exactly: no box at rest, a quiet fill on
+            // hover, and the active tab's raised fill + accent underline while
+            // its popup is open. No borders, no accent dots.
+            if active {
+                canvas.fill_rounded_rect(*r, 6.0 * s, self.theme.bg);
+                canvas.fill_rect(
+                    Rect::new(r.x, r.bottom() - 2.0 * s, r.w, 2.0 * s),
+                    self.theme.accent,
                 );
+            } else if hovered {
+                let rule = self.theme.rule;
+                canvas.fill_rounded_rect(*r, 6.0 * s, Color::rgba(rule.r, rule.g, rule.b, 90));
             }
             let label_text;
             let label = if *index == 2 {
-                label_text = format!("◐ {:?}", self.settings.theme);
+                label_text = format!("Theme: {:?}", self.settings.theme);
                 label_text.as_str()
             } else {
                 *label
             };
+            let size = 11.0 * s;
+            let text_w = self.fonts.measure(FontStyle::Regular, label, size);
             canvas.draw_text(
                 &self.fonts,
                 label,
-                r.x + 15.0 * self.scale,
-                r.y + 16.0 * self.scale,
+                r.x + (r.w - text_w) / 2.0,
+                r.y + 16.0 * s,
                 TextSpec {
-                    size: 11.0 * self.scale,
-                    style: FontStyle::Bold,
-                    color: if active { self.theme.bg } else { self.theme.fg },
+                    size,
+                    style: FontStyle::Regular,
+                    color: if active || hovered {
+                        self.theme.fg
+                    } else {
+                        self.theme.muted
+                    },
                 },
             );
         }
@@ -3449,7 +3479,8 @@ impl App {
         let x = 24.0 * s;
         let w = (self.width - 2.0 * x).max(200.0 * s);
         let top = LIST_TOP * s;
-        let (list_top, list_row_h, _) = self.list_geometry();
+        let list_top = LIST_ROW_Y * s;
+        let list_row_h = LIST_ROW_H * s;
         let connections = &self.snapshot.connections;
         let mut p = self.painter(&mut *canvas);
         if connections.is_empty() {
@@ -3464,24 +3495,25 @@ impl App {
             );
             return;
         }
-        let tcp = connections
-            .iter()
-            .filter(|c| c.protocol.eq_ignore_ascii_case("TCP"))
-            .count();
-        let udp = connections
-            .iter()
-            .filter(|c| c.protocol.eq_ignore_ascii_case("UDP"))
-            .count();
-        let established = connections
-            .iter()
-            .filter(|c| c.state.eq_ignore_ascii_case("ESTABLISHED"))
-            .count();
-        let listening = connections
-            .iter()
-            .filter(|c| {
-                c.state.eq_ignore_ascii_case("LISTEN") || c.state.eq_ignore_ascii_case("LISTENING")
-            })
-            .count();
+        // One pass instead of four full scans of the connection list per frame.
+        let mut tcp = 0usize;
+        let mut udp = 0usize;
+        let mut established = 0usize;
+        let mut listening = 0usize;
+        for c in connections {
+            if c.protocol.eq_ignore_ascii_case("TCP") {
+                tcp += 1;
+            } else if c.protocol.eq_ignore_ascii_case("UDP") {
+                udp += 1;
+            }
+            if c.state.eq_ignore_ascii_case("ESTABLISHED") {
+                established += 1;
+            } else if c.state.eq_ignore_ascii_case("LISTEN")
+                || c.state.eq_ignore_ascii_case("LISTENING")
+            {
+                listening += 1;
+            }
+        }
         let tint = Color::rgba(
             self.theme.accent.r,
             self.theme.accent.g,
@@ -3619,7 +3651,8 @@ impl App {
         let x = 24.0 * s;
         let w = (self.width - 2.0 * x).max(200.0 * s);
         let top = LIST_TOP * s;
-        let (list_top, row_h, _) = self.list_geometry();
+        let list_top = LIST_ROW_Y * s;
+        let row_h = LIST_ROW_H * s;
         let mut p = self.painter(&mut *canvas);
         p.section(
             x,
@@ -3826,10 +3859,15 @@ pub fn run_gui() -> ! {
     let app = App::new(first, capabilities, rx, source_name);
     let flag = app.refresh_flag();
     thread::spawn(move || loop {
+        // F5 asks for a sample now. Produce exactly one, then keep the normal
+        // cadence: the old code ticked twice on a refresh, and the UI thread
+        // also drained the flag, so the request never reliably arrived.
         if flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
             if let Ok(snap) = sampler.tick() {
                 let _ = tx.send(snap);
             }
+            thread::sleep(Duration::from_millis(interval));
+            continue;
         }
         if let Ok(snap) = sampler.tick() {
             let _ = tx.send(snap);
@@ -3927,6 +3965,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     app.width = width as f32;
     app.height = height as f32;
     app.scale = 1.0;
+    app.sync_scroll_metrics();
     let mut canvas = Canvas::new(width, height);
     app.paint(&mut canvas);
     fs::write(out, canvas.to_ppm())?;
@@ -4250,6 +4289,49 @@ mod tests {
             app.on_tick(&mut host);
         }
         assert!(app.tip_text.is_some());
+    }
+
+    #[test]
+    fn refresh_flag_is_not_drained_by_the_ui_thread() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.refresh
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        app.on_tick(&mut host);
+        assert!(
+            app.refresh.load(std::sync::atomic::Ordering::Relaxed),
+            "on_tick must leave the F5 flag for the sampler worker"
+        );
+    }
+
+    #[test]
+    fn row_count_cache_tracks_the_last_row_build() {
+        let mut app = app();
+        app.view_mode = ViewMode::Flat;
+        let rows = app.rows();
+        assert_eq!(app.row_count.get(), rows.len());
+        assert_eq!(app.list_geometry().2, rows.len());
+    }
+
+    #[test]
+    fn smoothing_only_runs_when_a_snapshot_is_adopted() {
+        let mut app = app();
+        let id = app.snapshot.processes[0].id;
+        app.smooth_cpu.insert(id, 1.0);
+        let mut host = NullHost::default();
+        app.on_tick(&mut host);
+        assert_eq!(
+            app.smooth_cpu.get(&id),
+            Some(&1.0),
+            "an EMA must not be advanced on a heartbeat with no new sample"
+        );
+    }
+
+    #[test]
+    fn footer_labels_use_only_bundled_font_glyphs() {
+        // OS fallback fonts are not bundled; a decorative glyph here would make
+        // golden renders depend on which fonts the CI machine has installed.
+        assert!(FOOTER_LABELS.iter().all(|label| label.is_ascii()));
     }
 
     #[test]

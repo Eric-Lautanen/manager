@@ -133,7 +133,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "--fake-clock" => {
                         opts.fake_clock = Some(value.parse().map_err(|_| "bad --fake-clock")?)
                     }
-                    _ => unreachable!(),
+                    _ => return Err(format!("unhandled option: {arg}")),
                 }
             }
             _ => {

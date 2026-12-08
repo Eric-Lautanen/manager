@@ -384,6 +384,69 @@ commandments: when we deviate, we say why here.
 - **Unverified:** the confirm dialog was verified visually in both dark and light themes; the
   admin/elevation UAC path remains unit-tested only.
 
+## 2026-12-08 — performance / code-quality pass
+
+A read-only audit of the whole tree found the following; these are the fixes made and the
+items deliberately deferred.
+
+**Fixed**
+- **Row model rebuilds.** `rows()` allocates a `String` per row (`display_name`, group labels),
+  a `HashSet` and a `BTreeMap`. It was being called 2–6x per frame: `on_tick` →
+  `sync_scroll_metrics` → `list_geometry` → `rows().len()`, `update_leader` → `rows().first()`,
+  `paint_rows` → `rows()` *and* `list_geometry()` again, plus MouseMove/MouseDown/Scroll.
+  Added `row_count: Cell<usize>` published by `rows()`; `list_geometry()` now reads the cache,
+  `paint_rows` uses constants + `rows.len()`, and `paint_connections` / `paint_list_table` no
+  longer call `list_geometry()` at all. `sync_scroll_metrics()` no longer rebuilds rows 25x/sec.
+- **Connections counts** were four separate full scans of the connection list per frame; now one
+  pass. Users no longer groups the snapshot three times per frame.
+- **Smoothing cadence.** `update_smoothing()` ran every 40 ms heartbeat, so the "65% old / 35%
+  new" EMA was applied ~12x per 500 ms sample and converged far too fast; it also rebuilt a
+  `Vec` and `HashSet` of N each time. It (and `update_leader()`, which rebuilds rows) now run
+  only when a new snapshot is actually adopted.
+- **Auto-theme polling.** `on_tick` called `platform::system_prefers_dark()` twice per 40 ms
+  (a registry read + two wide-string allocations). Now checked at most once per wall-clock
+  second, once per check; `Event::ThemeChanged` still drives immediate changes on Windows.
+- **F5 race.** Both the UI thread and the sampler worker did `refresh.swap(false)`, so the UI
+  usually cleared the flag before the worker woke. Removed the UI-side drain; the worker now
+  emits exactly one sample per wake-up (the old code ticked twice on a refresh).
+- **Icon cache.** `paint_rows` cloned the whole `(w, h, Vec<u32>)` bitmap for every visible row
+  every frame (up to 16 KB each) and the cache was unbounded. Now the entry is borrowed from a
+  single `Ref`, and the cache clears at 256 entries. Verified with a 5,000-process release
+  frame-time test: ~3.8 ms → ~2.7 ms per frame (60 fps budget is 16.7 ms).
+- **Win32 correctness.** `process_icon` leaked `ICONINFO.hbmMask` when `hbmColor` was null
+  (mask-only icons); all exits now share one cleanup path and `GetDC` is null-checked. Added
+  `const` layout asserts for `BITMAP`/`BITMAPINFOHEADER`/`BITMAPINFO`/`ICONINFO` on 64-bit.
+  `owner_and_elevation` now reads `TOKEN_USER` through a typed `#[repr(C)]` struct (instead of
+  `buffer[0] as usize`, which assumed little-endian 64-bit) and validates `returned` length.
+- **Robustness / determinism.** `cli::parse_args` returned `unreachable!()` on an unhandled
+  future option — now an `Err`. Command lines/paths drawn in `paint_rows` pass through
+  `model::sanitize`. `ScrollState::reduce_motion` is wired to the platform preference. Footer
+  labels are ASCII-only, removing the last OS-font dependency from golden renders. A
+  `render_headless` call now sizes scroll metrics so its scrollbar is correct.
+- **Scrollbar** is omitted entirely when the list fits instead of drawing a full-height dead thumb.
+
+**Tests added:** release 5,000-process frame-time test in `tests/performance.rs` (ignored by
+default like the existing soak), plus unit tests for the refresh flag, row-count cache,
+smoothing cadence, ASCII footer labels, expanded-group indentation and tooltip/cursor behaviour.
+
+**Deferred / honest limitations** (recorded rather than claimed fixed):
+- `rows()` still builds the full row model once per paint; a full state-keyed `RefCell` cache
+  with off-screen-only label formatting would be the next step for 2,000+ process 60 fps.
+- `FontSystem::trim()` clears the whole glyph cache (rasterization cliff) and drops the OS
+  fallback chain, whose mapped font handles are leaked/re-mapped on the next miss. This is
+  copied editor code; fixing it means adding LRU eviction and a properly owned mapping, plus a
+  headless `no_system_fonts` mode. Current goldens are deterministic because all drawn glyphs
+  are now bundled/ASCII and headless renders suppress emoji/icons.
+- `process_icon` still does synchronous `ExtractIconExW` on the UI thread for the first paint of
+  a new path; a bounded LRU on a worker thread would remove that I/O from paint.
+- CI cross-target checks use `cargo check`, not `cargo clippy`; AGENTS.md asks for clippy too.
+  Locally we run cross-target clippy (x86_64 linux/macOS) plus aarch64 `cargo check`.
+- Synchronous config/session writes still happen on the UI thread (small, infrequent).
+- ROADMAP §3 budgets (cold start, own CPU < 1%, idle RAM, 1-hour soak) still have no automated
+  CI measurement; the new frame-time test is the first step.
+- macOS/Linux `cfg` branches that are gated on `test` are type-checked by cross-target clippy
+  but not exercised by unit tests.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);
