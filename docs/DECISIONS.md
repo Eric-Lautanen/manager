@@ -605,6 +605,38 @@ and round-trips lowercase JSON values. `tame` uses a detached restore helper and
 native `notify-send`/`osascript` delivery remains unverified; the custom popup has no "open this
 process" action yet. These are documented, not claimed as working.
 
+## 2026-12-09 — Alerts tab, tray lifecycle, layout density
+
+**Alerts tab.** A 7th tab shows every rule with pause/delete. Rather than a second sidecar file,
+the paused flag lives in the rule grammar itself as a trailing ` paused` token, so
+`parse`/`format_rule`/`upsert_in` round-trip it and both GUI and CLI see one source of truth.
+Paused rules are skipped by `evaluate` and never retired by `expire`; unpausing restarts their
+sustain timer. `Rule` stays a plain struct; no dependencies.
+
+**Close-to-tray.** The user asked that closing the window leave it in the tray until "Quit
+Manager" is chosen. `Host::hide/show` were added; Windows implements them, and `WM_CLOSE` /
+the title-bar X hide while `WM_QUERYENDSESSION` (shutdown) and the tray Quit command still exit.
+macOS/Linux quit on close because they have no tray backend — documented, not faked.
+`handoff_to_running` now also reveals a hidden window on a second launch.
+
+**Dynamic default size.** The earlier fixed 800×900 request is now derived from the screen at
+launch: height capped at 900 and by the screen minus a 40 px margin, width capped at 800 and
+kept below the height so the window is always taller than wide. Centering stays in the backends.
+This avoids an off-screen window on 768-high displays.
+
+**Column density.** The Processes table now uses adaptive narrower widths, a greyscale state
+glyph (filled/ring/cross discs) and single-unit durations. State words were the widest column;
+the glyph frees ~70 px for the command line. Tab labels are abbreviated so all seven fit on a
+tall narrow window; tooltips still show full names.
+
+**Modality.** Every open overlay — not just the context menu — is now modal for hover, clicks,
+wheel and pan. Painting also suppresses row highlights while an overlay is open, so the model
+(view state) is authoritative rather than relying on an event having fired.
+
+**Honest gaps:** macOS/Linux have no tray, no custom notification window and no per-OS status
+icon; the ~40 ms heartbeat and sampler cadence are not yet reduced while tray-hidden (a future
+performance item).
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

@@ -183,5 +183,8 @@ pub enum Event {
     /// A tray icon was clicked or one of its menu items was chosen.
     #[cfg(any(target_os = "windows", test))]
     TrayAction(TrayAction),
+    /// OS shutdown / explicit "Quit Manager". Unlike [`Event::CloseRequested`]
+    /// this must exit, not hide to the tray.
+    QuitRequested,
     CloseRequested,
 }

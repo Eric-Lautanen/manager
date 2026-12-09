@@ -1199,13 +1199,13 @@ unsafe fn tray_menu(st: &mut State, hwnd: Hwnd) {
     if menu.is_null() {
         return;
     }
-    let open = wide("Open manager");
+    let open = wide("Open Manager");
     let pause = wide(if st.handler.is_paused() {
         "Resume updates"
     } else {
         "Pause updates"
     });
-    let quit = wide("Quit");
+    let quit = wide("Quit Manager");
     ffi::append_menu_w(menu, ffi::MF_STRING, TRAY_OPEN, open.as_ptr());
     ffi::append_menu_w(menu, ffi::MF_STRING, TRAY_PAUSE, pause.as_ptr());
     ffi::append_menu_w(menu, ffi::MF_STRING, TRAY_QUIT, quit.as_ptr());
@@ -1642,6 +1642,17 @@ impl Host for WinHost {
     fn is_visible(&self) -> bool {
         // SAFETY: hand-bound IsWindowVisible with our own HWND.
         unsafe { is_window_visible(self.hwnd) != 0 }
+    }
+    fn hide(&mut self) {
+        // SAFETY: hand-bound ShowWindow with our own HWND.
+        unsafe { show_window(self.hwnd, SW_HIDE) };
+    }
+    fn show(&mut self) {
+        // SAFETY: hand-bound ShowWindow + SetForegroundWindow with our own HWND.
+        unsafe {
+            show_window(self.hwnd, SW_RESTORE);
+            set_foreground_window(self.hwnd);
+        }
     }
     fn minimize(&mut self) {
         // A tray-started window is already hidden. ShowWindow(SW_MINIMIZE) on a
@@ -2908,7 +2919,7 @@ unsafe extern "system" fn wndproc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) 
             // close button writes the session first, so the next launch
             // reopens the window it had. Windows re-sends this as WM_CLOSE if
             // the shutdown is cancelled, which the destroyed window never sees.
-            dispatch(st, hwnd, Event::CloseRequested);
+            dispatch(st, hwnd, Event::QuitRequested);
             1
         }
         WM_APP_TRAY => {
@@ -3049,7 +3060,8 @@ pub(crate) unsafe fn handoff_to_running(files: &[std::path::PathBuf]) -> Result<
                 0,
                 &cds as *const ffi::CopyDataStruct as Lparam,
             );
-            if is_iconic(target) != 0 {
+            // A tray-hidden window is not iconic, so check visibility too.
+            if is_iconic(target) != 0 || is_window_visible(target) == 0 {
                 show_window(target, SW_RESTORE);
             }
             // Whatever started this second process wanted the *existing*
@@ -3124,15 +3136,20 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
         let asked = handler.initial_window();
         let start_hidden = handler.start_hidden();
         let maximized = asked.is_some_and(|g| g.maximized);
-        let (win_w, win_h) = (super::DEFAULT_SIZE.0 as i32, super::DEFAULT_SIZE.1 as i32);
         let (sx, sy) = (
             get_system_metrics(SM_CXSCREEN),
             get_system_metrics(SM_CYSCREEN),
         );
+        let (win_w, win_h) = super::default_size(sx, sy);
         let centered = if sx > 0 && sy > 0 {
             ((sx - win_w) / 2, (sy - win_h) / 2, win_w, win_h)
         } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h)
+            (
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                super::DEFAULT_SIZE.0 as i32,
+                super::DEFAULT_SIZE.1 as i32,
+            )
         };
         let desktop = (
             get_system_metrics(SM_XVIRTUALSCREEN),

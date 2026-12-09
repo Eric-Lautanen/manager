@@ -10,10 +10,22 @@ use crate::{
     },
 };
 
-/// Default window size when the last session left no geometry: true 16:9.
-/// One definition for every backend plus the app/CLI fallbacks, so the
-/// default open size cannot drift per OS.
-pub const DEFAULT_SIZE: (usize, usize) = (1280, 720);
+/// Upper bound for the default window: taller than wide, but not larger than
+/// this. The real default is derived from the screen at launch (see
+/// [`default_size`]) so short displays still get a usable, centered window.
+pub const DEFAULT_SIZE: (usize, usize) = (800, 900);
+
+/// A screen-aware default: as tall as fits, always taller than wide, with a
+/// margin so the taskbar/menu bar never covers the window. `screen` is in the
+/// same units the backend will create the window with.
+pub fn default_size(screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let margin = 40;
+    let h = DEFAULT_SIZE.1 as i32;
+    let h = h.min((screen_h - margin).max(240));
+    let w = DEFAULT_SIZE.0 as i32;
+    let w = w.min((screen_w - margin).max(240)).min((h - 60).max(240));
+    (w.max(240), h.max(240))
+}
 
 /// Lines a wheel notch scrolls — Windows' own default, and what every
 /// mainstream app does, so a notch here moves the page by as much as a notch
@@ -140,6 +152,11 @@ pub trait Host {
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn quit(&mut self);
+    /// Hide the window without quitting (close-to-tray). Default is a no-op for
+    /// backends without a tray.
+    fn hide(&mut self) {}
+    /// Reveal a hidden window (tray "Open"). Default is a no-op.
+    fn show(&mut self) {}
     /// Whether the main window is currently visible. Tray-only starts are
     /// hidden; alerts then need a separate visible surface.
     fn is_visible(&self) -> bool {
@@ -591,6 +608,103 @@ pub fn print_err_line(s: &str) {
     }
 }
 
+/// Host that does nothing — except hold clipboard text so copy/paste paths
+/// are testable headlessly.
+pub struct NullHost {
+    pub quit_requested: bool,
+    /// Last value passed to `set_animating`, so tests can see the app ask for
+    /// frames (and stop asking for them).
+    pub animating: bool,
+    /// How many times it was asked, to catch a caller re-arming every frame.
+    pub animate_calls: usize,
+    pub clipboard: Option<String>,
+    /// Returned by `open_file_dialog`; tests set it to simulate a pick.
+    pub picked_file: Option<std::path::PathBuf>,
+    /// Returned by `save_file_dialog`; tests set it to simulate a Save-As pick.
+    pub save_file: Option<std::path::PathBuf>,
+    /// Last URL passed to `open_url` (tests assert on it).
+    pub opened_url: Option<String>,
+    /// Simulated result of `elevate`; `None` means success.
+    pub elevate_error: Option<String>,
+    /// How many times `elevate` was called.
+    pub elevate_calls: usize,
+    /// Reported by `is_elevated`, so tests can cover the already-elevated path.
+    pub elevated: bool,
+    pub hide_calls: usize,
+    pub show_calls: usize,
+    pub visible: bool,
+}
+
+impl Default for NullHost {
+    fn default() -> Self {
+        Self {
+            quit_requested: false,
+            animating: false,
+            animate_calls: 0,
+            clipboard: None,
+            picked_file: None,
+            save_file: None,
+            opened_url: None,
+            elevate_error: None,
+            elevate_calls: 0,
+            elevated: false,
+            hide_calls: 0,
+            show_calls: 0,
+            visible: true,
+        }
+    }
+}
+
+impl Host for NullHost {
+    fn request_redraw(&mut self) {}
+    fn set_title(&mut self, _title: &str) {}
+    fn clipboard_get(&mut self) -> Option<String> {
+        self.clipboard.clone()
+    }
+    fn clipboard_set(&mut self, text: &str) {
+        self.clipboard = Some(text.to_string());
+    }
+    fn open_file_dialog(&mut self) -> Option<std::path::PathBuf> {
+        self.picked_file.take()
+    }
+    fn save_file_dialog(&mut self, _default_name: &str) -> Option<std::path::PathBuf> {
+        self.save_file.take()
+    }
+    fn open_url(&mut self, url: &str) {
+        self.opened_url = Some(url.to_string());
+    }
+    fn minimize(&mut self) {}
+    fn toggle_maximize(&mut self) {}
+    fn quit(&mut self) {
+        self.quit_requested = true;
+    }
+    fn hide(&mut self) {
+        self.hide_calls += 1;
+        self.visible = false;
+    }
+    fn show(&mut self) {
+        self.show_calls += 1;
+        self.visible = true;
+    }
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+    fn elevate(&mut self) -> std::result::Result<(), String> {
+        self.elevate_calls += 1;
+        match &self.elevate_error {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
+    }
+    fn is_elevated(&self) -> bool {
+        self.elevated
+    }
+    fn set_animating(&mut self, on: bool) {
+        self.animating = on;
+        self.animate_calls += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +713,21 @@ mod tests {
     /// 1920×1080 monitors side by side.
     fn desktop() -> (i32, i32, i32, i32) {
         (0, 0, 3840, 1080)
+    }
+
+    #[test]
+    fn default_size_is_taller_than_wide_and_fits_the_screen() {
+        let (w, h) = default_size(1920, 1080);
+        assert!(h > w, "default should be taller than wide: {w}x{h}");
+        assert!(w <= DEFAULT_SIZE.0 as i32 && h <= DEFAULT_SIZE.1 as i32);
+        let (w2, h2) = default_size(1024, 768);
+        assert!(h2 <= 768 - 40, "must leave room for the taskbar");
+        assert!(
+            h2 > w2,
+            "short screens still get a taller window: {w2}x{h2}"
+        );
+        let (w3, h3) = default_size(400, 300);
+        assert!(w3 >= 240 && h3 >= 240);
     }
 
     #[test]
@@ -676,69 +805,5 @@ mod tests {
         // narrower than the minimum grab width.
         assert!(title_reachable(0, 0, 64, 64, desktop()));
         assert!(title_reachable(0, 0, 100, 80, desktop()));
-    }
-}
-
-/// Host that does nothing — except hold clipboard text so copy/paste paths
-/// are testable headlessly.
-#[derive(Default)]
-pub struct NullHost {
-    pub quit_requested: bool,
-    /// Last value passed to `set_animating`, so tests can see the app ask for
-    /// frames (and stop asking for them).
-    pub animating: bool,
-    /// How many times it was asked, to catch a caller re-arming every frame.
-    pub animate_calls: usize,
-    pub clipboard: Option<String>,
-    /// Returned by `open_file_dialog`; tests set it to simulate a pick.
-    pub picked_file: Option<std::path::PathBuf>,
-    /// Returned by `save_file_dialog`; tests set it to simulate a Save-As pick.
-    pub save_file: Option<std::path::PathBuf>,
-    /// Last URL passed to `open_url` (tests assert on it).
-    pub opened_url: Option<String>,
-    /// Simulated result of `elevate`; `None` means success.
-    pub elevate_error: Option<String>,
-    /// How many times `elevate` was called.
-    pub elevate_calls: usize,
-    /// Reported by `is_elevated`, so tests can cover the already-elevated path.
-    pub elevated: bool,
-}
-
-impl Host for NullHost {
-    fn request_redraw(&mut self) {}
-    fn set_title(&mut self, _title: &str) {}
-    fn clipboard_get(&mut self) -> Option<String> {
-        self.clipboard.clone()
-    }
-    fn clipboard_set(&mut self, text: &str) {
-        self.clipboard = Some(text.to_string());
-    }
-    fn open_file_dialog(&mut self) -> Option<std::path::PathBuf> {
-        self.picked_file.take()
-    }
-    fn save_file_dialog(&mut self, _default_name: &str) -> Option<std::path::PathBuf> {
-        self.save_file.take()
-    }
-    fn open_url(&mut self, url: &str) {
-        self.opened_url = Some(url.to_string());
-    }
-    fn minimize(&mut self) {}
-    fn toggle_maximize(&mut self) {}
-    fn quit(&mut self) {
-        self.quit_requested = true;
-    }
-    fn elevate(&mut self) -> std::result::Result<(), String> {
-        self.elevate_calls += 1;
-        match &self.elevate_error {
-            Some(reason) => Err(reason.clone()),
-            None => Ok(()),
-        }
-    }
-    fn is_elevated(&self) -> bool {
-        self.elevated
-    }
-    fn set_animating(&mut self, on: bool) {
-        self.animating = on;
-        self.animate_calls += 1;
     }
 }

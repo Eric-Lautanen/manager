@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — Alerts tab, tray lifecycle, dynamic size, tighter columns
+
+- New **Alerts** tab (`Ctrl+7`, palette entry) lists every configured rule with its condition,
+  status and per-row **Pause/Resume** and **Delete** buttons. Row hover/select, keyboard Up/Down/
+  Space/Delete, scrolling and the empty state are all wired. Rules carry a persisted ` paused`
+  token in `alerts.cfg`; paused rules never fire or expire. `manager alerts pause|resume <name>`
+  and `paused` in `alerts list --json` give agents the same control.
+- Window close now **hides to the system tray** on Windows; only tray **"Quit Manager"** (or OS
+  shutdown) exits. Tray "Open Manager" and a second launch restore a hidden window. macOS/Linux
+  still quit on close because they have no tray yet.
+- Default window size is now **screen-derived**: as tall as fits (max 900), always taller than
+  wide (max 800), centered, with a taskbar margin. Short displays get a smaller centered size.
+- Processes table: narrower adaptive columns, a **greyscale state glyph** instead of words, and
+  single-unit durations (`2d`, `3h`, `15m`, `39s`). Column widths scale down on narrow windows
+  so the command line keeps a readable slice; tab labels are abbreviated to fit all seven.
+- All open popups are now modal for hover, clicks, wheel and touch pan; rows behind a menu or
+  dialog are no longer highlighted. Painting itself suppresses row highlights while an overlay
+  is open. Editor spacing is driven by one shared layout with generous vertical gaps.
+- Added regression tests for pause/delete, tab indices, close/quit lifecycle, dynamic default
+  size, compact durations and modal hover. Golden re-baselined.
+
 ## Unreleased — modal menus and editor spacing
 
 - Process context menus are now modal: while one is open, mouse hover, clicks, wheel and touch

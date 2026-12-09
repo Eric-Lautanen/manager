@@ -81,7 +81,11 @@ Rules are stored in `alerts.cfg`. `for` is how long the condition must hold, `ev
 cooldown. Over (`>`) and under (`<`)
 both work; unsupported subjects are rejected at load time. `manager alerts explain <subject>`
 tells an agent what can be sampled, and `manager --source=fake:alert alerts check --json`
-fires a deterministic rule for tests. Alerts appear as short-lived cards in the lower-right of the window; clicking a card selects
+fires a deterministic rule for tests. The **Alerts** tab (`Ctrl+7`) lists every rule with
+pause/resume and delete buttons; `manager alerts pause|resume <name>` does the same for agents.
+Closing the window leaves manager in the **system tray** on Windows — use the tray's
+"Quit Manager" to exit. The window opens centered at a screen-derived size: as tall as fits,
+always taller than wide. Alerts appear as short-lived cards in the lower-right of the window; clicking a card selects
 the process. On Windows a native notification is a **custom-rendered topmost card** drawn by
 manager itself — no PowerShell window — and is also shown automatically when the main window is
 hidden in the tray. Rules pinned to a PID are cancelled when that process exits (or the PID is
@@ -114,7 +118,7 @@ Keyboard shortcuts (also shown with `F1` in the app):
 | `] / [` | next / previous sort column |
 | `r` | reverse the current sort |
 | `t` | cycle flat / tree / apps view |
-| `Ctrl+1..6` | processes / performance / connections / users / startup / services |
+| `Ctrl+1..7` | processes / performance / connections / users / startup / services / alerts |
 | `Ctrl+T` | cycle light / medium / dark theme |
 | `wheel` | scroll the process list |
 | `Ctrl+K / Ctrl+P` | command palette |

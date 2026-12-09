@@ -125,6 +125,9 @@ io: pid:1234@1765123200000 disk.read > 10m
   `age`.
 - Unsupported subjects (per-process GPU/network, system GPU, etc.) are rejected with a
   line-numbered parse error. An unavailable sampled metric never fires.
+- A trailing ` paused` token keeps a rule without deleting it: `hot: cpu.total > 90 paused`.
+  Paused rules never fire, never expire, and can be resumed. `manager alerts pause|resume <name>`
+  toggles it; `alerts list --json` reports `paused`.
 - Rule names must be unique and cannot contain `:` or `|`. Negative thresholds, `every 0s`,
   durations over 24h and `pid:N@0` are rejected. Start ticks must be positive: `0` means the OS
   could not report one and cannot safely pin a PID.
@@ -138,7 +141,7 @@ io: pid:1234@1765123200000 disk.read > 10m
 - `manager notify <message>` shows a custom-rendered lower-right notification window on
   Windows (no shell, no console); `--json` reports the delivery label. On macOS/Linux it uses
   the desktop helper and says when delivery is unavailable.
-- `manager alerts list|add|remove|explain|check --json` manages rules for agents. `check` is a
+- `manager alerts list|add|remove|pause|resume|explain|check --json` manages rules for agents. `check` is a
   one-shot test: it primes sustain timers as though the condition already held, so a rule with
   `for 30s` can be verified immediately. `manager notify <message>` sends a best-effort native
   toast.

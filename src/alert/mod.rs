@@ -31,6 +31,9 @@ pub struct Rule {
     pub threshold: f64,
     pub sustain_secs: u64,
     pub cooldown_secs: u64,
+    /// Persisted in `alerts.cfg` as a trailing ` paused` token. A paused rule
+    /// is kept (and can be resumed) but never fires or expires.
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +352,10 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
         if !names.insert(name.clone()) {
             return Err(error("duplicate rule name"));
         }
+        let (rest, paused) = match rest.trim().strip_suffix(" paused") {
+            Some(stripped) => (stripped.trim_end(), true),
+            None => (rest.trim(), false),
+        };
         let (condition, cooldown) = split_clause(rest, " every ");
         let (condition, sustain) = split_clause(condition, " for ");
         let cooldown_secs = match cooldown {
@@ -396,6 +403,7 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
             threshold,
             sustain_secs,
             cooldown_secs,
+            paused,
         });
     }
     Ok(rules)
@@ -440,6 +448,9 @@ pub fn format_rule(rule: &Rule) -> String {
     }
     if rule.cooldown_secs != 60 {
         line.push_str(&format!(" every {}s", rule.cooldown_secs));
+    }
+    if rule.paused {
+        line.push_str(" paused");
     }
     line
 }
@@ -594,7 +605,8 @@ pub fn expire(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> Ve
     let mut retired = Vec::new();
     for rule in rules {
         let key = rule_key(rule);
-        if state.cancelled.contains(&key) {
+        if rule.paused || state.cancelled.contains(&key) {
+            state.since.remove(&key);
             continue;
         }
         match rule.parsed.target {
@@ -655,7 +667,7 @@ pub fn evaluate(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> 
     let mut fired = Vec::new();
     for rule in rules {
         let key = rule_key(rule);
-        if state.cancelled.contains(&key) {
+        if rule.paused || state.cancelled.contains(&key) {
             continue;
         }
         let Some((value, pid, start)) =
@@ -964,6 +976,37 @@ mod tests {
         assert!(parse("a:b: cpu.total > 1\n").is_err());
         assert!(parse("x: pid:100@0 cpu > 1\n").is_err());
         assert!(parse("x: pid:100@99999999999999999999 cpu > 1\n").is_err());
+    }
+
+    #[test]
+    fn paused_rules_never_fire_and_round_trip() {
+        let mut snap = snapshot();
+        snap.system.cpu_total = ModelMetric::Value(95.0);
+        let rules = parse("off: cpu.total > 90 paused\n").unwrap();
+        assert!(rules[0].paused);
+        let mut state = AlertState::default();
+        state.prime(&rules, snap.taken_at_wall);
+        assert!(evaluate(&snap, &rules, &mut state).is_empty());
+        let line = format_rule(&rules[0]);
+        assert!(line.ends_with(" paused"), "{line}");
+        assert!(parse(&line).unwrap()[0].paused);
+        // Resuming makes it fire again.
+        let mut resumed = rules[0].clone();
+        resumed.paused = false;
+        assert_eq!(
+            evaluate(&snap, &[resumed], &mut AlertState::default()).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn paused_rules_are_not_retired_on_process_exit() {
+        let mut snap = snapshot();
+        let rules = parse("off: pid:100@2000 cpu > 1 paused\n").unwrap();
+        let mut state = AlertState::default();
+        assert!(expire(&snap, &rules, &mut state).is_empty());
+        snap.processes.retain(|p| p.id.pid != 100);
+        assert!(expire(&snap, &rules, &mut state).is_empty());
     }
 
     #[test]

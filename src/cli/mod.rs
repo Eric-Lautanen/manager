@@ -463,7 +463,10 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                 ),
                 ("slow", vec![]),
                 ("port", vec!["<port>"]),
-                ("alerts", vec!["[list|add|remove|explain|check]"]),
+                (
+                    "alerts",
+                    vec!["[list|add|remove|pause|resume|explain|check]"],
+                ),
                 ("notify", vec!["<message>"]),
                 ("--show-notification", vec!["<message> (internal helper)"]),
                 ("snapshot", vec!["<save|open|list|show>", "[file]"]),
@@ -1643,6 +1646,7 @@ fn alerts_command(opts: &Options) -> Result<(), CliError> {
                                     ("threshold", jnum(rule.threshold)),
                                     ("sustain_secs", jnum(rule.sustain_secs as f64)),
                                     ("cooldown_secs", jnum(rule.cooldown_secs as f64)),
+                                    ("paused", jbool(rule.paused)),
                                     ("rule", jstring(alert::format_rule(rule))),
                                 ])
                             })
@@ -1678,6 +1682,29 @@ fn alerts_command(opts: &Options) -> Result<(), CliError> {
                 ]));
             } else {
                 println!("added");
+            }
+            Ok(())
+        }
+        "pause" | "resume" => {
+            let wanted = opts.command.get(1).map(String::as_str).unwrap_or("pause");
+            let name = opts
+                .command
+                .get(2)
+                .ok_or_else(|| CliError::usage("alerts pause/resume needs a rule name"))?;
+            let Some(rule) = rules.iter().find(|rule| rule.name == *name).cloned() else {
+                return Err(CliError::not_found(format!("no rule named '{name}'")));
+            };
+            let mut updated = rule.clone();
+            updated.paused = wanted == "pause";
+            alert::upsert_in(opts.config_dir.clone(), &updated).map_err(CliError::io)?;
+            if opts.json {
+                print_json(&io::json::object(vec![
+                    ("ok", jbool(true)),
+                    ("name", jstring(name)),
+                    ("paused", jbool(updated.paused)),
+                ]));
+            } else {
+                println!("{}", if updated.paused { "paused" } else { "resumed" });
             }
             Ok(())
         }

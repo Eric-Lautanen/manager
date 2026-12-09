@@ -38,9 +38,9 @@ const HEADER_Y: f32 = TITLE_H + 13.0;
 // HEADER_Y + 10 puts the first row's text 29 px below the header's, matching
 // the 28 px between process rows. The old +26 left a whole empty line.
 const ROW_Y: f32 = HEADER_Y + 10.0;
-const COLUMN_WIDTHS: [f32; 8] = [60.0, 240.0, 105.0, 70.0, 110.0, 70.0, 80.0, 60.0];
+const COLUMN_WIDTHS: [f32; 8] = [54.0, 210.0, 34.0, 62.0, 96.0, 48.0, 54.0, 50.0];
 const FOOTER_H: f32 = 26.0;
-const MIN_WIDTH: f32 = 640.0;
+const MIN_WIDTH: f32 = 480.0;
 /// Shared geometry for Connections / Users / Startup / Services list tabs.
 const LIST_TOP: f32 = TITLE_H + 12.0;
 const LIST_HEADER_Y: f32 = LIST_TOP + 34.0;
@@ -85,6 +85,7 @@ enum Tab {
     Users,
     Startup,
     Services,
+    Alerts,
 }
 
 impl Tab {
@@ -96,6 +97,7 @@ impl Tab {
             Self::Users => "Users",
             Self::Startup => "Startup",
             Self::Services => "Services",
+            Self::Alerts => "Alerts",
         }
     }
 
@@ -106,6 +108,7 @@ impl Tab {
             3 => Self::Users,
             4 => Self::Startup,
             5 => Self::Services,
+            6 => Self::Alerts,
             _ => Self::Processes,
         }
     }
@@ -118,22 +121,21 @@ impl Tab {
             Self::Users => 3,
             Self::Startup => 4,
             Self::Services => 5,
+            Self::Alerts => 6,
         }
     }
 }
 
 fn tab_names() -> Vec<(String, bool)> {
-    [
-        Tab::Processes,
-        Tab::Performance,
-        Tab::Connections,
-        Tab::Users,
-        Tab::Startup,
-        Tab::Services,
-    ]
-    .iter()
-    .map(|tab| (tab.name().to_owned(), false))
-    .collect()
+    // Short labels keep all seven tabs visible on a tall, narrow window.
+    ["Proc", "Perf", "Conn", "Users", "Startup", "Svcs", "Alerts"]
+        .iter()
+        .map(|name| ((*name).to_owned(), false))
+        .collect()
+}
+
+fn tab_full_name(index: usize) -> &'static str {
+    Tab::from_index(index).name()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +220,12 @@ struct PendingKill {
 
 /// A short-lived alert card in the lower-right of the window. `ticks` counts
 /// heartbeats so it survives a paused sampler and needs no wall-clock calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlertRowAction {
+    Toggle,
+    Delete,
+}
+
 #[derive(Clone, Debug)]
 struct AlertToast {
     message: String,
@@ -466,7 +474,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 3] = [
             ("Space", "Pause / resume"),
             ("] / [", "Sort columns"),
             ("r", "Reverse sort"),
-            ("Ctrl+1/2", "Switch tab"),
+            ("Ctrl+1..7", "Switch tab"),
             ("F5", "Refresh now"),
         ],
     ),
@@ -546,6 +554,7 @@ enum PaletteAction {
     ToggleOnlyMine,
     ToggleHideSystem,
     AlertSelected,
+    AlertsTab,
 }
 
 const PALETTE: &[(&str, PaletteAction)] = &[
@@ -561,6 +570,7 @@ const PALETTE: &[(&str, PaletteAction)] = &[
     ("services tab", PaletteAction::ServicesTab),
     ("show only my processes", PaletteAction::ToggleOnlyMine),
     ("hide system processes", PaletteAction::ToggleHideSystem),
+    ("alerts tab", PaletteAction::AlertsTab),
     ("alert on selected process", PaletteAction::AlertSelected),
     ("refresh now", PaletteAction::Refresh),
     ("pause / resume updates", PaletteAction::Pause),
@@ -716,6 +726,12 @@ pub struct App {
     toasts: Vec<AlertToast>,
     /// Text of the per-process alert rule being edited, plus an inline error.
     alert_edit: Option<AlertEditor>,
+    /// Selected / hovered row in the Alerts tab, keyed by rule index.
+    alert_selection: Option<usize>,
+    alert_hover_row: Option<usize>,
+    /// Optional override so tests (and future ` --config-dir` GUI launches)
+    /// can keep alert files hermetic.
+    alert_dir: Option<std::path::PathBuf>,
     session: Session,
     start_minimized: bool,
     minimized_once: bool,
@@ -850,6 +866,9 @@ impl App {
             alerts_fired: Vec::new(),
             toasts: Vec::new(),
             alert_edit: None,
+            alert_selection: None,
+            alert_hover_row: None,
+            alert_dir: None,
             session,
             start_minimized: settings.start_minimized,
             minimized_once: false,
@@ -1220,6 +1239,7 @@ impl App {
                 LIST_ROW_H * s,
                 self.snapshot.lists.services.len(),
             ),
+            Tab::Alerts => (LIST_ROW_Y * s, LIST_ROW_H * s, self.alert_rules.len()),
             Tab::Performance => (LIST_ROW_Y * s, LIST_ROW_H * s, 0),
         }
     }
@@ -1258,6 +1278,19 @@ impl App {
         );
     }
 
+    /// The window close button hides to the tray on Windows (the tray menu's
+    /// "Quit Manager" is the only way out); platforms without a tray quit.
+    fn close_window(&self, host: &mut dyn Host) {
+        #[cfg(target_os = "windows")]
+        {
+            host.hide();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            host.quit();
+        }
+    }
+
     fn on_tick(&mut self, host: &mut dyn Host) {
         let mut changed = false;
         if let Some((text, ticks)) = self.notice.take() {
@@ -1285,6 +1318,7 @@ impl App {
         if self.mouse_idle_ticks > 8 && self.hover_list {
             self.hover_list = false;
             self.hover_row = None;
+            self.alert_hover_row = None;
         }
         if self.start_minimized && !self.minimized_once {
             host.minimize();
@@ -1342,7 +1376,7 @@ impl App {
                     });
                 }
                 self.toasts.truncate(4);
-                let _ = crate::alert::remove_in(None, &cancelled);
+                let _ = crate::alert::remove_in(self.alert_dir.clone(), &cancelled);
                 self.alert_rules
                     .retain(|rule| !cancelled.contains(&rule.name));
                 self.alert_state.forget(&cancelled);
@@ -1470,6 +1504,7 @@ impl App {
                 self.hide_system = !self.hide_system;
                 self.persist_settings();
             }
+            PaletteAction::AlertsTab => self.set_tab(Tab::Alerts),
             PaletteAction::Refresh => self
                 .refresh
                 .store(true, std::sync::atomic::Ordering::Relaxed),
@@ -1792,12 +1827,12 @@ impl App {
                 return;
             }
         };
-        if let Err(error) = crate::alert::upsert_in(None, &parsed[0]) {
+        if let Err(error) = crate::alert::upsert_in(self.alert_dir.clone(), &parsed[0]) {
             editor.error = Some(error);
             self.alert_edit = Some(editor);
             return;
         }
-        let rules = crate::alert::load_in(None).unwrap_or_default();
+        let rules = crate::alert::load_in(self.alert_dir.clone()).unwrap_or_default();
         self.alert_state.forget(&[parsed[0].name.clone()]);
         self.alert_rules = rules;
         self.set_notice(&format!("alert '{}' saved", parsed[0].name));
@@ -2111,6 +2146,38 @@ impl App {
             }
             return;
         }
+        if self.tab == Tab::Alerts && self.active_overlay().is_none() && !mods.ctrl {
+            match key {
+                Key::Up => {
+                    if !self.alert_rules.is_empty() {
+                        self.alert_selection = Some(
+                            self.alert_selection
+                                .map(|i| i.saturating_sub(1))
+                                .unwrap_or(0),
+                        );
+                    }
+                }
+                Key::Down => {
+                    let n = self.alert_rules.len();
+                    if n > 0 {
+                        self.alert_selection =
+                            Some((self.alert_selection.map(|i| i + 1).unwrap_or(0)).min(n - 1));
+                    }
+                }
+                Key::Char(' ') | Key::Enter => {
+                    if let Some(index) = self.alert_selection {
+                        self.apply_alert_action(index, AlertRowAction::Toggle);
+                    }
+                }
+                Key::Delete => {
+                    if let Some(index) = self.alert_selection {
+                        self.apply_alert_action(index, AlertRowAction::Delete);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match key {
             Key::Char('g') if mods.ctrl => self.goto = Some(String::new()),
             Key::Char('k') | Key::Char('p') if mods.ctrl => self.palette_open = true,
@@ -2148,6 +2215,7 @@ impl App {
             Key::Char('4') if mods.ctrl => self.set_tab(Tab::Users),
             Key::Char('5') if mods.ctrl => self.set_tab(Tab::Startup),
             Key::Char('6') if mods.ctrl => self.set_tab(Tab::Services),
+            Key::Char('7') if mods.ctrl => self.set_tab(Tab::Alerts),
             Key::Char(']') => {
                 self.sort = self.sort.next();
                 self.sort_ascending = false;
@@ -2370,6 +2438,152 @@ impl App {
         self.sync_scroll_metrics();
     }
 
+    fn alert_columns(&self) -> [(&'static str, f32); 4] {
+        let s = self.scale;
+        let factor = ((self.width - 48.0 * s) / (680.0 * s)).clamp(0.5, 1.0);
+        [
+            ("NAME", 180.0 * s * factor),
+            ("CONDITION", 260.0 * s * factor),
+            ("STATUS", 90.0 * s * factor),
+            ("ACTIONS", 150.0 * s * factor),
+        ]
+    }
+
+    /// One shared source of truth for the Alerts tab's action buttons: painting
+    /// and hit-testing both read these rects (in viewport space).
+    fn alert_row_rects(&self) -> Vec<(Rect, usize, AlertRowAction)> {
+        let s = self.scale;
+        let x = 24.0 * s;
+        let columns = self.alert_columns();
+        let actions_x = x + columns[..3].iter().map(|(_, w)| w).sum::<f32>();
+        let list_top = LIST_ROW_Y * s;
+        let row_h = LIST_ROW_H * s;
+        let button_w = 62.0 * s;
+        let button_h = 18.0 * s;
+        let gap = 8.0 * s;
+        let mut out = Vec::new();
+        for index in 0..self.alert_rules.len() {
+            let y = list_top + index as f32 * row_h - self.scroll.offset;
+            out.push((
+                Rect::new(actions_x, y + 2.0 * s, button_w, button_h),
+                index,
+                AlertRowAction::Toggle,
+            ));
+            out.push((
+                Rect::new(actions_x + button_w + gap, y + 2.0 * s, button_w, button_h),
+                index,
+                AlertRowAction::Delete,
+            ));
+        }
+        out
+    }
+
+    fn apply_alert_action(&mut self, index: usize, action: AlertRowAction) {
+        let Some(rule) = self.alert_rules.get(index).cloned() else {
+            return;
+        };
+        let name = rule.name.clone();
+        match action {
+            AlertRowAction::Toggle => {
+                let mut updated = rule;
+                updated.paused = !updated.paused;
+                if crate::alert::upsert_in(self.alert_dir.clone(), &updated).is_err() {
+                    self.set_notice("could not save the alert");
+                    return;
+                }
+                self.set_notice(&format!(
+                    "alert '{}' {}",
+                    name,
+                    if updated.paused { "paused" } else { "resumed" }
+                ));
+            }
+            AlertRowAction::Delete => {
+                if crate::alert::remove_in(self.alert_dir.clone(), std::slice::from_ref(&name))
+                    .is_err()
+                {
+                    self.set_notice("could not delete the alert");
+                    return;
+                }
+                self.set_notice(&format!("alert '{}' deleted", name));
+            }
+        }
+        self.alert_rules = crate::alert::load_in(self.alert_dir.clone()).unwrap_or_default();
+        self.alert_state.forget(std::slice::from_ref(&name));
+        self.alert_selection = None;
+        self.alerts_fired.retain(|item| item.name != name);
+    }
+
+    /// Column widths scaled down on narrow windows so the command line keeps
+    /// a readable slice instead of being pushed off-screen.
+    fn columns(&self) -> [f32; 8] {
+        let s = self.scale;
+        let available = self.width - 12.0 * s - 120.0 * s;
+        let base: f32 = COLUMN_WIDTHS.iter().sum();
+        let factor = (available / base).clamp(0.35, 1.0);
+        let mut out = [0.0f32; 8];
+        for (i, width) in COLUMN_WIDTHS.iter().enumerate() {
+            out[i] = width * factor;
+        }
+        out
+    }
+
+    /// A small greyscale state glyph instead of the words "running"/"sleeping".
+    fn paint_state_glyph(
+        &self,
+        canvas: &mut Canvas,
+        x: f32,
+        y: f32,
+        state: crate::model::ProcessState,
+    ) {
+        use crate::model::ProcessState;
+        let s = self.scale;
+        let d = 10.0 * s;
+        let gx = x + 2.0 * s;
+        let gy = y + 9.0 * s;
+        let base = self.theme.fg;
+        let grey = |alpha: u8| crate::gfx::color::Color::rgba(base.r, base.g, base.b, alpha);
+        let disc = |canvas: &mut Canvas, colour: crate::gfx::color::Color, pad: f32| {
+            canvas.fill_rounded_rect(
+                Rect::new(gx + pad, gy + pad, d - 2.0 * pad, d - 2.0 * pad),
+                (d - 2.0 * pad) / 2.0,
+                colour,
+            );
+        };
+        let cross = |canvas: &mut Canvas, colour: crate::gfx::color::Color| {
+            let thick = 1.5 * s;
+            canvas.fill_rect(
+                Rect::new(gx + 1.0 * s, gy + d / 2.0 - thick / 2.0, d - 2.0 * s, thick),
+                colour,
+            );
+            canvas.fill_rect(
+                Rect::new(gx + d / 2.0 - thick / 2.0, gy + 1.0 * s, thick, d - 2.0 * s),
+                colour,
+            );
+        };
+        match state {
+            ProcessState::Running => disc(canvas, grey(230), 0.0),
+            ProcessState::Sleeping => disc(canvas, grey(120), 0.0),
+            ProcessState::DiskWait => disc(canvas, grey(170), 0.0),
+            ProcessState::Stopped => {
+                disc(canvas, grey(90), 0.0);
+                disc(canvas, self.theme.bg, 2.0 * s);
+            }
+            ProcessState::Zombie => {
+                disc(canvas, grey(70), 0.0);
+                disc(canvas, self.theme.bg, 2.0 * s);
+                cross(canvas, grey(150));
+            }
+            ProcessState::NotResponding => {
+                disc(canvas, grey(230), 0.0);
+                cross(canvas, self.theme.bg);
+            }
+            ProcessState::Unknown => {
+                disc(canvas, grey(60), 0.0);
+                disc(canvas, self.theme.bg, 2.0 * s);
+            }
+        }
+    }
+
     fn paint_header(&self, canvas: &mut Canvas) {
         let y = HEADER_Y * self.scale;
         let spec = TextSpec {
@@ -2385,16 +2599,17 @@ impl App {
                 self.snapshot.system.cpu_total.value().unwrap_or(0.0)
             }))),
             format_bytes(self.snapshot.system.mem_used),
-            "THREADS".to_owned(),
-            "CPU TIME".to_owned(),
+            "THDS".to_owned(),
+            "CPU T".to_owned(),
             "AGE".to_owned(),
         ];
         let mut x = 12.0 * self.scale;
-        for (text, w) in headers.iter().zip(COLUMN_WIDTHS) {
+        let widths = self.columns();
+        for (text, w) in headers.iter().zip(widths) {
             canvas.draw_text(&self.fonts, text, x, y, spec);
             x += w * self.scale;
         }
-        let cmd_x = 12.0 * self.scale + COLUMN_WIDTHS.iter().sum::<f32>() * self.scale;
+        let cmd_x = 12.0 * self.scale + widths.iter().sum::<f32>() * self.scale;
         canvas.draw_text(&self.fonts, "COMMAND LINE", cmd_x, y, spec);
         canvas.fill_rect(
             Rect::new(0.0, y + 6.0 * self.scale, self.width, 1.0 * self.scale),
@@ -2479,6 +2694,9 @@ impl App {
 
     fn paint_rows(&self, canvas: &mut Canvas) {
         let rows = self.rows();
+        // Painting decides from state, not from an event having fired: no row
+        // behind an open menu/dialog is ever highlighted.
+        let overlays_open = self.active_overlay().is_some();
         // paint_rows is Processes-only, so its geometry is constant. Calling
         // list_geometry() here rebuilt the whole row model a second time per frame.
         let top = ROW_Y * self.scale;
@@ -2523,12 +2741,12 @@ impl App {
             if y + row_h < top || y > self.height - FOOTER_H * self.scale {
                 continue;
             }
-            if self.selection == Some(p.id) {
+            if !overlays_open && self.selection == Some(p.id) {
                 canvas.fill_rect(
                     Rect::new(0.0, y, self.width, ROW_H * self.scale),
                     self.theme.sel,
                 );
-            } else if self.hover_row == Some(p.id) {
+            } else if !overlays_open && self.hover_row == Some(p.id) {
                 let accent = self.theme.accent;
                 canvas.fill_rect(
                     Rect::new(0.0, y, self.width, ROW_H * self.scale),
@@ -2536,7 +2754,8 @@ impl App {
                 );
             }
             let badge_d = 18.0 * self.scale;
-            let name_x = 12.0 * self.scale + COLUMN_WIDTHS[0] * self.scale;
+            let widths = self.columns();
+            let name_x = 12.0 * self.scale + widths[0] * self.scale;
             let indent = row.indent * self.scale;
             if indent > 0.0 {
                 // Quiet tree guide: a vertical spine plus a short elbow into
@@ -2634,22 +2853,27 @@ impl App {
                     },
                 );
             }
-            let name_chars = ((COLUMN_WIDTHS[1] * self.scale - badge_d - 8.0 * self.scale - indent)
+            let name_chars = ((widths[1] * self.scale - badge_d - 8.0 * self.scale - indent)
                 / (7.0 * self.scale))
                 .max(8.0) as usize;
             let cols = [
                 p.id.pid.to_string(),
                 truncate(&row.label, name_chars),
-                p.state.as_str().to_owned(),
+                String::new(), // state is a greyscale glyph, not text
                 format_cpu(row.cpu),
                 format_bytes(row.memory),
-                format_metric(p.threads, 0),
-                format_duration(p.cpu_time),
-                format_duration(p.age_secs),
+                format_short_count(p.threads),
+                format_compact_duration(p.cpu_time),
+                format_compact_duration(p.age_secs),
             ];
             let mut x = 12.0 * self.scale;
             for (j, text) in cols.iter().enumerate() {
-                let w = COLUMN_WIDTHS[j] * self.scale;
+                let w = widths[j] * self.scale;
+                if j == 2 {
+                    self.paint_state_glyph(canvas, x, y, p.state);
+                    x += w;
+                    continue;
+                }
                 if j == 3 {
                     if let Some(cpu) = p.cpu_pct.value() {
                         let accent = self.theme.accent;
@@ -3130,11 +3354,7 @@ impl App {
                 TitleHit::Maximize => "Maximize / restore window".to_owned(),
                 TitleHit::Close => "Close manager".to_owned(),
                 TitleHit::Search => "Filter processes · press / to focus".to_owned(),
-                TitleHit::Tab(i) => format!(
-                    "{} tab · Ctrl+{}",
-                    names.get(i).map(|(name, _)| name.as_str()).unwrap_or("?"),
-                    i + 1
-                ),
+                TitleHit::Tab(i) => format!("{} tab · Ctrl+{}", tab_full_name(i), i + 1),
                 _ => return None,
             });
         }
@@ -3145,7 +3365,8 @@ impl App {
         }
         if self.tab == Tab::Processes && y > HEADER_Y * s && y < ROW_Y * s {
             let mut edge = 12.0 * s;
-            for (i, width) in COLUMN_WIDTHS.iter().enumerate() {
+            let widths = self.columns();
+            for (i, width) in widths.iter().enumerate() {
                 let right = edge + *width * s;
                 if x >= edge && x < right {
                     return Some(
@@ -3859,8 +4080,6 @@ impl Handler for App {
             Event::MouseDown { x, y, button } => {
                 let point = crate::gfx::geom::Point { x, y };
                 let (list_top, list_row_h, _) = self.list_geometry();
-                let in_chrome =
-                    y <= titlebar::HEIGHT * self.scale || y >= self.height - FOOTER_H * self.scale;
                 let overlay = self.overlay_rect();
                 let inside = overlay.is_some_and(|(r, _)| r.contains(point));
                 let close_clicked = self.overlay_close_rect().is_some_and(|r| r.contains(point));
@@ -3927,11 +4146,11 @@ impl Handler for App {
                     } else {
                         self.close_overlay();
                     }
-                } else if overlay.is_some() && !in_chrome && !inside {
+                } else if overlay.is_some() && !inside {
                     // Clicking outside an open popup dismisses it instead of
-                    // reaching the process rows underneath.
+                    // reaching rows, the title bar or the footer underneath.
                     self.close_overlay();
-                } else if !in_chrome && self.show_settings {
+                } else if self.show_settings {
                     self.selection = None;
                     self.hover_menu = None;
                     if let Some((_, index)) = self
@@ -3943,7 +4162,7 @@ impl Handler for App {
                     } else if !self.settings_panel_rect().contains(point) {
                         self.show_settings = false;
                     }
-                } else if !in_chrome && overlay.is_some() && inside {
+                } else if overlay.is_some() && inside {
                     // A popup with no mouse controls absorbs clicks on its body.
                 } else if y <= titlebar::HEIGHT * self.scale {
                     // Any click on the title bar drops the row highlight and the menu.
@@ -3959,7 +4178,7 @@ impl Handler for App {
                         TitleHit::Drag => {}
                         TitleHit::Minimize => host.minimize(),
                         TitleHit::Maximize => host.toggle_maximize(),
-                        TitleHit::Close => host.quit(),
+                        TitleHit::Close => self.close_window(host),
                         TitleHit::Shield => self.request_elevation(host),
                         _ => {}
                     }
@@ -3992,6 +4211,23 @@ impl Handler for App {
                         self.scroll
                             .scroll_smooth(if y < thumb_y { -page } else { page });
                     }
+                } else if self.tab == Tab::Alerts {
+                    self.alert_selection = None;
+                    if button == MouseButton::Left {
+                        if let Some((_, index, action)) = self
+                            .alert_row_rects()
+                            .into_iter()
+                            .find(|(r, _, _)| r.contains(point))
+                        {
+                            self.apply_alert_action(index, action);
+                        } else {
+                            let (list_top, alert_row_h, _) = self.list_geometry();
+                            let row = ((y - list_top + self.scroll.offset) / alert_row_h) as usize;
+                            if row < self.alert_rules.len() {
+                                self.alert_selection = Some(row);
+                            }
+                        }
+                    }
                 } else if self.tab != Tab::Processes {
                     // Clicking any other tab's content is outside the process table.
                     self.selection = None;
@@ -4002,8 +4238,9 @@ impl Handler for App {
                     self.selection = None;
                     self.menu = None;
                     // Click-to-sort: the header columns are hit regions, like Task Manager.
+                    let widths = self.columns();
                     let mut edge = 12.0 * self.scale;
-                    for (column, width) in COLUMN_WIDTHS.iter().enumerate() {
+                    for (column, width) in widths.iter().enumerate() {
                         let right = edge + *width * self.scale;
                         if x >= edge && x < right {
                             if let Some(key) = SortKey::from_column(column) {
@@ -4035,6 +4272,8 @@ impl Handler for App {
                             self.selection = Some(id);
                             self.menu = Some(MenuState { id, x, y });
                             self.hover_menu = None;
+                            self.hover_row = None;
+                            self.hover_list = false;
                         }
                     } else {
                         // Blank space below the last row is outside the table.
@@ -4050,22 +4289,34 @@ impl Handler for App {
                 self.mouse_idle_ticks = 0;
                 self.mouse_x = x;
                 self.mouse_y = y;
-                if self.menu.is_some() {
+                if self.active_overlay().is_some() {
+                    // Any open popup (menu, alert editor, settings, palette,
+                    // confirm...) is modal: rows, title bar and footer behind
+                    // it must not highlight or react to the pointer.
                     let point = crate::gfx::geom::Point { x, y };
                     self.hover_menu = self
                         .menu_rects()
                         .iter()
                         .position(|(r, _)| r.contains(point));
+                    self.settings_hover = if self.show_settings {
+                        self.settings_rects()
+                            .iter()
+                            .position(|(r, _)| r.contains(point))
+                    } else {
+                        None
+                    };
                     self.hover_close = self.overlay_close_rect().is_some_and(|r| r.contains(point));
-                    // Everything behind the menu stays inert.
+                    self.hover_confirm = self
+                        .confirm_rects()
+                        .iter()
+                        .position(|(r, _)| r.contains(point));
                     self.tip_target = None;
                     self.tip_text = None;
-                    self.settings_hover = None;
-                    self.hover_confirm = None;
                     self.footer_hover = None;
                     self.hover_title = None;
                     self.hover_list = false;
                     self.hover_row = None;
+                    self.alert_hover_row = None;
                     self.scroll_drag = false;
                 } else {
                     self.tip_target = self.tooltip_at(x, y);
@@ -4110,6 +4361,15 @@ impl Handler for App {
                             && y < self.height - FOOTER_H * self.scale
                         {
                             self.rows().get(row).map(|r| r.process.id)
+                        } else {
+                            None
+                        };
+                        self.alert_hover_row = if self.tab == Tab::Alerts
+                            && y >= list_top
+                            && y < self.height - FOOTER_H * self.scale
+                        {
+                            let row = ((y - list_top + self.scroll.offset) / list_row_h) as usize;
+                            (row < self.alert_rules.len()).then_some(row)
                         } else {
                             None
                         };
@@ -4166,6 +4426,7 @@ impl Handler for App {
             Event::MouseLeave => {
                 self.hover_list = false;
                 self.hover_row = None;
+                self.alert_hover_row = None;
                 self.mouse_idle_ticks = 0;
                 self.tip_target = None;
                 self.tip_delay = 0;
@@ -4174,7 +4435,10 @@ impl Handler for App {
             Event::MouseUp { .. } => self.scroll_drag = false,
             #[cfg(any(target_os = "windows", test))]
             Event::TrayAction(action) => match action {
-                crate::ui::event::TrayAction::Open => host.request_redraw(),
+                crate::ui::event::TrayAction::Open => {
+                    host.show();
+                    host.request_redraw();
+                }
                 crate::ui::event::TrayAction::Pause => {
                     self.paused = !self.paused;
                     self.set_notice(if self.paused {
@@ -4185,7 +4449,8 @@ impl Handler for App {
                 }
                 crate::ui::event::TrayAction::Quit => host.quit(),
             },
-            Event::CloseRequested => host.quit(),
+            Event::QuitRequested => host.quit(),
+            Event::CloseRequested => self.close_window(host),
             #[cfg(any(target_os = "windows", target_os = "macos", test))]
             _ => {}
         }
@@ -4226,6 +4491,7 @@ impl Handler for App {
             Tab::Users => self.paint_users(canvas),
             Tab::Startup => self.paint_startup(canvas),
             Tab::Services => self.paint_services(canvas),
+            Tab::Alerts => self.paint_alerts(canvas),
         }
         self.paint_overlay(canvas);
     }
@@ -4792,19 +5058,119 @@ impl App {
             },
         );
     }
+
+    /// All configured rules, with a pause/resume and delete button on each row.
+    fn paint_alerts(&self, canvas: &mut Canvas) {
+        let s = self.scale;
+        let x = 24.0 * s;
+        let w = (self.width - 2.0 * x).max(200.0 * s);
+        let columns = self.alert_columns();
+        let top = LIST_TOP * s;
+        let list_top = LIST_ROW_Y * s;
+        let row_h = LIST_ROW_H * s;
+        let rules = &self.alert_rules;
+        let mut p = self.painter(canvas);
+        p.section(
+            x,
+            x + w,
+            top + 10.0 * s,
+            &format!("ALERTS · {} rules", rules.len()),
+        );
+        let header_y = LIST_HEADER_Y * s;
+        let mut hx = x;
+        for (label, width) in &columns {
+            p.text(label, hx, header_y, 10.0, true, self.theme.muted);
+            hx += width;
+        }
+        p.canvas.fill_rect(
+            Rect::new(x, header_y + 6.0 * s, w, 1.0 * s),
+            self.theme.rule,
+        );
+        if rules.is_empty() {
+            p.text(
+                "No alerts yet. Right-click a process and choose 'Alert on this process...'.",
+                x,
+                list_top + 14.0 * s,
+                12.0,
+                false,
+                self.theme.muted,
+            );
+            return;
+        }
+        let first = (self.scroll.offset / row_h) as usize;
+        let visible = ((self.height - FOOTER_H * s - list_top) / row_h).ceil() as usize + 1;
+        let clip_h = (self.height - FOOTER_H * s - list_top).max(0.0);
+        p.canvas
+            .set_clip(Some(Rect::new(0.0, list_top, self.width, clip_h)));
+        let buttons = self.alert_row_rects();
+        for i in 0..visible {
+            let index = first + i;
+            if index >= rules.len() {
+                break;
+            }
+            let y = list_top + index as f32 * row_h - self.scroll.offset;
+            if y + row_h < list_top {
+                continue;
+            }
+            p.row(Rect::new(x, y, w, row_h), false, index % 2 == 1);
+            if self.alert_selection == Some(index) || self.alert_hover_row == Some(index) {
+                p.canvas
+                    .fill_rect(Rect::new(x, y, w, row_h), self.theme.sel);
+            }
+            let rule = &rules[index];
+            let condition = format!(
+                "{} {} {}",
+                rule.subject,
+                rule.op,
+                crate::alert::format_value(rule.parsed.metric, rule.threshold)
+            );
+            let cells = [
+                truncate(&rule.name, 28),
+                truncate(&condition, 46),
+                if rule.paused { "Paused" } else { "Active" }.to_owned(),
+                String::new(),
+            ];
+            let mut cx = x;
+            for (j, cell) in cells.iter().enumerate() {
+                if j < 3 {
+                    p.text(cell, cx, y + 15.0 * s, 11.0, false, self.theme.fg);
+                }
+                cx += columns[j].1;
+            }
+            for (rect, row_index, action) in &buttons {
+                if *row_index != index {
+                    continue;
+                }
+                let label = match action {
+                    AlertRowAction::Toggle => {
+                        if rule.paused {
+                            "Resume"
+                        } else {
+                            "Pause"
+                        }
+                    }
+                    AlertRowAction::Delete => "Delete",
+                };
+                p.canvas.fill_rounded_rect(*rect, 5.0 * s, self.theme.sel);
+                p.text(
+                    label,
+                    rect.x + 8.0 * s,
+                    rect.y + 13.0 * s,
+                    9.5,
+                    true,
+                    self.theme.fg,
+                );
+            }
+        }
+        p.canvas.set_clip(None);
+        self.paint_scrollbar(&mut *p.canvas, list_top);
+    }
 }
 
 fn format_cpu(m: Metric<f32>) -> String {
     match m {
         Metric::Value(v) => format!("{v:.1}%"),
         Metric::Unavailable(Unavailable::NotYetSampled) => "—".into(),
-        Metric::Unavailable(r) => format!("— ({r})"),
-    }
-}
-
-fn format_metric<T: std::fmt::Display>(m: Metric<T>, _decimals: usize) -> String {
-    match m {
-        Metric::Value(v) => v.to_string(),
         Metric::Unavailable(r) => format!("— ({r})"),
     }
 }
@@ -4822,19 +5188,22 @@ fn format_bytes(m: Metric<u64>) -> String {
     }
 }
 
-fn format_duration(m: Metric<f64>) -> String {
+fn format_short_count(m: Metric<u32>) -> String {
     match m {
-        Metric::Value(secs) if secs >= 3600.0 => format!(
-            "{}h{}m",
-            (secs / 3600.0) as u64,
-            ((secs % 3600.0) / 60.0) as u64
-        ),
-        Metric::Value(secs) if secs >= 60.0 => {
-            format!("{}m{}s", (secs / 60.0) as u64, (secs % 60.0) as u64)
-        }
-        Metric::Value(secs) => format!("{secs:.0}s"),
-        Metric::Unavailable(Unavailable::NotYetSampled) => "—".into(),
-        Metric::Unavailable(r) => format!("— ({r})"),
+        Metric::Value(v) => v.to_string(),
+        Metric::Unavailable(_) => "—".into(),
+    }
+}
+
+/// One unit only (`2d`, `3h`, `15m`, `39s`): compact enough for a narrow
+/// column, with hover tooltips carrying the exact meaning.
+fn format_compact_duration(m: Metric<f64>) -> String {
+    match m {
+        Metric::Value(secs) if secs >= 86_400.0 => format!("{}d", (secs / 86_400.0) as u64),
+        Metric::Value(secs) if secs >= 3_600.0 => format!("{}h", (secs / 3_600.0) as u64),
+        Metric::Value(secs) if secs >= 60.0 => format!("{}m", (secs / 60.0) as u64),
+        Metric::Value(secs) => format!("{}s", secs as u64),
+        Metric::Unavailable(_) => "—".into(),
     }
 }
 
@@ -4982,6 +5351,16 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     app.sort = SortKey::Cpu;
     app.sort_ascending = false;
     app.selection = None;
+    if spec.iter().any(|item| item == "view=alerts") {
+        app.tab = Tab::Alerts;
+        app.alert_rules = crate::alert::parse(
+            "cpu hot: cpu.total > 90 for 30s\n\
+             browser mem: pid:100@2000 mem > 500m paused\n\
+             disk io: pid:100@2000 disk.read > 10m\n",
+        )
+        .unwrap_or_default();
+        app.sync_scroll_metrics();
+    }
     if alert_editor {
         app.open_alert_editor(crate::model::ProcessId::new(100, 2000));
     }
@@ -5293,7 +5672,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_buttons_still_work_while_a_popup_is_open() {
+    fn a_click_outside_a_popup_only_dismisses_it() {
         let mut app = app();
         app.show_help = true;
         let (r, _) = app.footer_rects()[1];
@@ -5305,8 +5684,22 @@ mod tests {
             },
             &mut NullHost::default(),
         );
-        assert!(!app.show_help);
-        assert!(app.show_about);
+        assert!(!app.show_help, "outside click dismisses the popup");
+        assert!(
+            !app.show_about,
+            "outside click must not activate the footer behind it"
+        );
+    }
+
+    #[test]
+    fn hovering_a_dialog_does_not_highlight_rows_behind_it() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.open_alert_editor(app.snapshot.processes[0].id);
+        // A point that would normally hover a process row.
+        app.on_event(Event::MouseMove { x: 200.0, y: 200.0 }, &mut host);
+        assert!(app.hover_row.is_none());
+        assert!(!app.hover_list);
     }
 
     #[test]
@@ -5827,6 +6220,113 @@ mod tests {
     }
 
     #[test]
+    fn close_button_hides_to_tray_on_windows() {
+        let app = app();
+        let mut host = NullHost::default();
+        app.close_window(&mut host);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(host.hide_calls, 1);
+            assert!(!host.quit_requested);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(host.quit_requested, "no tray: closing must quit");
+        }
+    }
+
+    #[test]
+    fn shutdown_and_tray_quit_really_exit() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        app.on_event(Event::QuitRequested, &mut host);
+        assert!(host.quit_requested);
+        let mut host = NullHost::default();
+        app.on_event(
+            Event::TrayAction(crate::ui::event::TrayAction::Quit),
+            &mut host,
+        );
+        assert!(host.quit_requested);
+    }
+
+    #[test]
+    fn alerts_tab_can_pause_and_delete_a_rule() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let dir = std::env::temp_dir().join(format!(
+            "manager-alerts-tab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let rules =
+            crate::alert::parse("cpu: cpu.total > 90\nmem: pid:100@2000 mem > 500m\n").unwrap();
+        crate::alert::save_in(Some(dir.clone()), &rules).unwrap();
+        app.alert_dir = Some(dir.clone());
+        app.alert_rules = rules;
+        app.tab = Tab::Alerts;
+        app.sync_scroll_metrics();
+        let buttons = app.alert_row_rects();
+        let (rect, _index, _action) = buttons
+            .iter()
+            .find(|(_, i, a)| *i == 0 && *a == AlertRowAction::Toggle)
+            .map(|(r, i, a)| (*r, *i, *a))
+            .unwrap();
+        app.on_event(
+            Event::MouseDown {
+                x: rect.x + rect.w / 2.0,
+                y: rect.y + rect.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        let paused = app
+            .alert_rules
+            .iter()
+            .find(|rule| rule.name == "cpu")
+            .expect("cpu rule should still exist");
+        assert!(paused.paused, "pause should persist");
+        let text = std::fs::read_to_string(dir.join("alerts.cfg")).unwrap();
+        assert!(
+            text.contains(" paused"),
+            "paused flag missing from config: {text}"
+        );
+        // Delete the second row.
+        let delete_index = app
+            .alert_rules
+            .iter()
+            .position(|rule| rule.name == "mem")
+            .expect("mem rule should still exist");
+        let buttons = app.alert_row_rects();
+        let (rect, _, _) = buttons
+            .iter()
+            .find(|(_, i, a)| *i == delete_index && *a == AlertRowAction::Delete)
+            .map(|(r, i, a)| (*r, *i, *a))
+            .unwrap();
+        app.on_event(
+            Event::MouseDown {
+                x: rect.x + rect.w / 2.0,
+                y: rect.y + rect.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert_eq!(app.alert_rules.len(), 1);
+        assert_eq!(app.alert_rules[0].name, "cpu");
+    }
+
+    #[test]
+    fn compact_durations_are_single_unit() {
+        assert_eq!(format_compact_duration(Metric::Value(39.0)), "39s");
+        assert_eq!(format_compact_duration(Metric::Value(900.0)), "15m");
+        assert_eq!(format_compact_duration(Metric::Value(7200.0)), "2h");
+        assert_eq!(format_compact_duration(Metric::Value(172800.0)), "2d");
+    }
+
+    #[test]
     fn theme_cycles_through_three_choices() {
         let mut app = app();
         // Start from a known theme: the initial one otherwise follows the OS
@@ -5844,7 +6344,7 @@ mod tests {
 
     #[test]
     fn tab_indices_round_trip() {
-        for index in 0..6 {
+        for index in 0..7 {
             assert_eq!(Tab::from_index(index).index(), index);
         }
     }

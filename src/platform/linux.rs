@@ -523,8 +523,6 @@ const ZPOINTER: i32 = 2; // ZPixmap
 const PROP_MODE_REPLACE: i32 = 0;
 const CURRENT_TIME: Time = 0;
 
-const WIN_W: c_uint = super::DEFAULT_SIZE.0 as c_uint;
-const WIN_H: c_uint = super::DEFAULT_SIZE.1 as c_uint;
 /// Selections with more than this many bytes travel as an `INCR` transfer
 /// (F6): a single `XChangeProperty` request may not exceed the server's max
 /// request size (about 256 KiB on a stock server), and larger text dies with
@@ -1863,11 +1861,12 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
         let asked = handler.initial_window();
         let maximized = asked.is_some_and(|g| g.maximized);
         let (sw, sh) = (XDisplayWidth(d, screen), XDisplayHeight(d, screen));
+        let (win_w, win_h) = super::default_size(sw, sh);
         let centered = (
-            ((sw - WIN_W as i32) / 2).max(0),
-            ((sh - WIN_H as i32) / 2).max(0),
-            WIN_W as i32,
-            WIN_H as i32,
+            ((sw - win_w) / 2).max(0),
+            ((sh - win_h) / 2).max(0),
+            win_w,
+            win_h,
         );
         let (x0, y0, win_w, win_h) = super::open_at(asked, (0, 0, sw, sh), centered);
         let win = XCreateSimpleWindow(

@@ -123,8 +123,8 @@ pub const SECTIONS: &[Section] = &[
         title: "Views",
         items: &[
             Binding::prose(
-                "Ctrl+1..6",
-                "processes / performance / connections / users / startup / services",
+                "Ctrl+1..7",
+                "processes / performance / connections / users / startup / services / alerts",
             ),
             Binding::key("Ctrl+T", "cycle light / medium / dark theme", ctrl('t')),
             Binding::prose("wheel", "scroll the process list"),

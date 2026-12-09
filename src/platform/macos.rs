@@ -301,8 +301,6 @@ const PASTEBOARD_TEXT: &str = "public.utf8-plain-text";
 /// `NSFilenamesPboardType` — Finder drags still populate it.
 const DRAG_TYPE: &str = "NSFilenamesPboardType";
 
-const WIN_W: f64 = super::DEFAULT_SIZE.0 as f64;
-const WIN_H: f64 = super::DEFAULT_SIZE.1 as f64;
 /// Widest manual edge-resize band (logical px), matching the X11 backend.
 const RESIZE_BAND: f32 = 6.0;
 const MIN_W: f64 = 200.0;
@@ -1401,11 +1399,12 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
             (full.size.w * scale as f64) as i32,
             (full.size.h * scale as f64) as i32,
         );
+        let (win_w, win_h) = super::default_size(full.size.w as i32, full.size.h as i32);
         let centered = (
-            ((full.size.w - WIN_W) / 2.0).max(0.0) as i32,
-            ((full.size.h - WIN_H) / 2.0).max(0.0) as i32,
-            WIN_W as i32,
-            WIN_H as i32,
+            ((full.size.w - win_w as f64) / 2.0).max(0.0) as i32,
+            ((full.size.h - win_h as f64) / 2.0).max(0.0) as i32,
+            win_w,
+            win_h,
         );
         let (gx, gy, gw, gh) = super::open_at(asked, desktop, centered);
         let to_pt = |v: i32| v as f64 / scale as f64;
@@ -1460,8 +1459,8 @@ pub fn run(handler: Box<dyn Handler>) -> Result<()> {
 
         let title = handler.title();
         let (cw, ch) = (
-            (WIN_W * scale as f64) as usize,
-            (WIN_H * scale as f64) as usize,
+            (win_w as f64 * scale as f64) as usize,
+            (win_h as f64 * scale as f64) as usize,
         );
         let mac = Box::new(Mac {
             handler,

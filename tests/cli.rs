@@ -318,6 +318,33 @@ fn alert_rules_can_be_managed_by_an_agent() {
 }
 
 #[test]
+fn alerts_can_be_paused_and_resumed_by_an_agent() {
+    let sandbox = Sandbox::new("pause");
+    let config = sandbox.arg();
+    let add = invoke(&[&config, "alerts", "add", "hot: cpu.total > 90", "--json"]);
+    assert!(add.status.success());
+    let pause = invoke(&[&config, "--json", "alerts", "pause", "hot"]);
+    assert!(pause.status.success());
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&pause.stdout)).unwrap();
+    assert_eq!(value.get("paused").and_then(|v| v.as_bool()), Some(true));
+    let list = invoke(&[&config, "--json", "alerts", "list"]);
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&list.stdout)).unwrap();
+    assert_eq!(
+        value.get("rules").and_then(|v| v.as_array()).unwrap()[0]
+            .get("paused")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let resume = invoke(&[&config, "--json", "alerts", "resume", "hot"]);
+    assert!(resume.status.success());
+    let text = std::fs::read_to_string(sandbox.dir.join("alerts.cfg")).unwrap();
+    assert!(
+        !text.contains(" paused"),
+        "resume should clear the flag: {text}"
+    );
+}
+
+#[test]
 fn a_one_shot_check_can_fire_a_sustained_rule() {
     let sandbox = Sandbox::new("sustain");
     let config = sandbox.arg();
