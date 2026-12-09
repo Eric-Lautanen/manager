@@ -1556,7 +1556,7 @@ impl App {
     fn alert_edit_rect(&self) -> Rect {
         let s = self.scale;
         let w = (600.0 * s).min(self.width - 24.0 * s).max(260.0 * s);
-        let h = (460.0 * s).min(self.height - 40.0 * s).max(300.0 * s);
+        let h = (460.0 * s).min((self.height - 40.0 * s).max(120.0 * s));
         Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
     }
 
@@ -1848,14 +1848,22 @@ impl App {
                         editor.focus = FIELDS[next];
                     }
                 }
-                Key::Backspace => {
+                Key::Backspace | Key::Delete => {
                     if let Some(editor) = self.alert_edit.as_mut() {
                         match editor.focus {
                             AlertField::Name => {
-                                editor.name.pop();
+                                if key == Key::Delete {
+                                    editor.name.clear();
+                                } else {
+                                    editor.name.pop();
+                                }
                             }
                             AlertField::Threshold => {
-                                editor.threshold.pop();
+                                if key == Key::Delete {
+                                    editor.threshold.clear();
+                                } else {
+                                    editor.threshold.pop();
+                                }
                             }
                             _ => {}
                         }
@@ -1891,13 +1899,7 @@ impl App {
                             }
                             AlertField::Op => {
                                 editor.op = match editor.op {
-                                    crate::alert::Op::Greater if backwards => {
-                                        crate::alert::Op::Less
-                                    }
                                     crate::alert::Op::Greater => crate::alert::Op::Less,
-                                    crate::alert::Op::Less if backwards => {
-                                        crate::alert::Op::Greater
-                                    }
                                     crate::alert::Op::Less => crate::alert::Op::Greater,
                                 };
                             }
@@ -3150,8 +3152,14 @@ impl App {
                 Rect::new(rect.x, rect.y + 6.0 * s, 3.0 * s, rect.h - 12.0 * s),
                 p.theme.accent,
             );
+            let room = if toast.pid.is_some() {
+                rect.w - 86.0 * s
+            } else {
+                rect.w - 24.0 * s
+            };
+            let max_chars = ((room / (5.6 * s)).max(8.0)) as usize;
             p.text(
-                &toast.message,
+                &truncate(&toast.message, max_chars),
                 rect.x + 12.0 * s,
                 rect.y + 18.0 * s,
                 10.5,
@@ -3424,14 +3432,18 @@ impl App {
                     p.theme.error,
                 );
             }
-            p.text(
-                "Tab field  ·  Left/Right choose  ·  type to enter a value  ·  Enter save  ·  Esc cancel",
-                x,
-                top + 372.0 * s,
-                9.0,
-                false,
-                p.theme.muted,
-            );
+            // On short windows the hint would collide with the action buttons;
+            // the same keys are in F1 help and the README.
+            if r.h >= 460.0 * s {
+                p.text(
+                    "Tab field  ·  Left/Right choose  ·  type to enter a value  ·  Enter save  ·  Esc cancel",
+                    x,
+                    top + 372.0 * s,
+                    9.0,
+                    false,
+                    p.theme.muted,
+                );
+            }
             for ((rect, _), label) in self
                 .alert_edit_buttons()
                 .into_iter()

@@ -188,7 +188,14 @@ pub struct AlertState {
     last_fired: HashMap<String, i64>,
 }
 
+fn rule_key(rule: &Rule) -> String {
+    format!("{}|{}", rule.name, rule.subject)
+}
+
 fn parse_size(text: &str) -> Option<f64> {
+    // Percent thresholds are written with a `%` in the UI and in hand-written
+    // rules; accept both `90` and `90%` without changing the stored number.
+    let text = text.trim().trim_end_matches('%').trim();
     let (digits, scale) = match text.as_bytes().last()? {
         b'g' | b'G' => (&text[..text.len() - 1], 1_073_741_824.0),
         b'm' | b'M' => (&text[..text.len() - 1], 1_048_576.0),
@@ -513,13 +520,27 @@ fn holds(rule: &Rule, value: f64) -> bool {
     }
 }
 
+/// One-shot checks (`manager alerts check`) have only a single snapshot. Prime the
+/// sustain timers so they evaluate as though the condition has already held long
+/// enough. Live GUI evaluation must not call this.
+impl AlertState {
+    pub fn prime(&mut self, rules: &[Rule], wall: i64) {
+        for rule in rules {
+            self.since.insert(
+                rule_key(rule),
+                wall.saturating_sub(rule.sustain_secs as i64 + 1),
+            );
+        }
+    }
+}
+
 /// Evaluate rules. A rule must hold for `sustain_secs` before firing and then rests for
 /// `cooldown_secs`. Missing data never fires. Only call this when a new snapshot is adopted.
 pub fn evaluate(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> Vec<Fired> {
     let now = snapshot.taken_at_wall;
     let mut fired = Vec::new();
     for rule in rules {
-        let key = format!("{}|{}", rule.name, rule.subject);
+        let key = rule_key(rule);
         let Some((value, pid, start)) =
             process_value(snapshot, &rule.parsed.target, rule.parsed.metric)
         else {
@@ -708,6 +729,7 @@ mod tests {
         assert!(parse("x: proc:chrome net.rx > 1m\n").is_err());
         assert!(parse("x: mem.virtual > 1g\n").is_err());
         assert!(parse("x: cpu.total > nope\n").is_err());
+        assert_eq!(parse("x: cpu.total > 90%\n").unwrap()[0].threshold, 90.0);
         assert!(parse("x: cpu.total > 5 for someday\n").is_err());
     }
 
@@ -724,6 +746,17 @@ mod tests {
         snap.taken_at_wall = 120;
         assert!(evaluate(&snap, &rules, &mut state).is_empty());
         snap.taken_at_wall = 172;
+        assert_eq!(evaluate(&snap, &rules, &mut state).len(), 1);
+    }
+
+    #[test]
+    fn prime_lets_a_one_shot_check_fire_a_sustained_rule() {
+        let mut snap = snapshot();
+        snap.system.cpu_total = ModelMetric::Value(95.0);
+        let rules = parse("hot: cpu.total > 90 for 30s\n").unwrap();
+        let mut state = AlertState::default();
+        assert!(evaluate(&snap, &rules, &mut state).is_empty());
+        state.prime(&rules, snap.taken_at_wall);
         assert_eq!(evaluate(&snap, &rules, &mut state).len(), 1);
     }
 

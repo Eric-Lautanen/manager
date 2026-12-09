@@ -706,6 +706,9 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
         "alerts" if opts.command.get(1).is_some_and(|s| s == "check") => {
             let rules = alert::load_in(opts.config_dir.clone()).map_err(CliError::from)?;
             let mut state = alert::AlertState::default();
+            // A one-shot check has no history: treat the condition as already
+            // sustained so a rule with `for 30s` can still be tested now.
+            state.prime(&rules, snap.taken_at_wall);
             let fired = alert::evaluate(&snap, &rules, &mut state);
             if opts.json {
                 print_json(&io::json::object(vec![(

@@ -318,6 +318,25 @@ fn alert_rules_can_be_managed_by_an_agent() {
 }
 
 #[test]
+fn a_one_shot_check_can_fire_a_sustained_rule() {
+    let sandbox = Sandbox::new("sustain");
+    let config = sandbox.arg();
+    let add = invoke(&[
+        &config,
+        "alerts",
+        "add",
+        "hot: cpu.total > 90 for 30s",
+        "--json",
+    ]);
+    assert!(add.status.success());
+    let out = invoke(&["--source=fake:alert", &config, "alerts", "check", "--json"]);
+    assert!(out.status.success());
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let fired = value.get("fired").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(fired.len(), 1, "one-shot check should prime sustain");
+}
+
+#[test]
 fn fake_alert_scenario_fires_a_structured_check() {
     let sandbox = Sandbox::new("fire");
     let config = sandbox.arg();

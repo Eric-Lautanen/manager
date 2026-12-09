@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — polish pass
+
+- The editor now fits short windows without clipping (the keyboard hint is hidden when there is
+  no room), toast text is truncated to its card, `Delete` clears a focused text field, and
+  thresholds accept a trailing `%` (`cpu.total > 90%`).
+- `manager alerts check` now primes sustain timers, so a one-shot agent check can fire a rule
+  that uses `for 30s` instead of always returning empty.
+- Verified the editor and toasts in all three themes plus a 640×480 window via deterministic
+  `--render` captures.
+
 ## Unreleased — structured alert editor
 
 - Replaced the raw rule line with a proper form: editable rule name, three target scopes

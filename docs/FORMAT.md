@@ -115,7 +115,8 @@ chrome: proc:chrome.exe mem > 4g for 60s
 io: pid:1234@1765123200000 disk.read > 10m
 ```
 
-- Operators: `>` (over) and `<` (under). Sizes accept `k`, `m`, `g`; durations accept `s`,
+- Operators: `>` (over) and `<` (under). Thresholds accept a trailing `%` (`90%`); sizes accept
+  `k`, `m`, `g`; durations accept `s`,
   `m`, `h`. `for` defaults to 0 s, `every` to 60 s.
 - System subjects: `cpu.total`, `mem.used`, `mem.available`, `swap.used`, `disk.read`,
   `disk.write`, `net.rx`, `net.tx`.
@@ -124,8 +125,10 @@ io: pid:1234@1765123200000 disk.read > 10m
   `age`.
 - Unsupported subjects (per-process GPU/network, system GPU, etc.) are rejected with a
   line-numbered parse error. An unavailable sampled metric never fires.
-- `manager alerts list|add|remove|explain|check --json` manages rules for agents; `manager
-  notify <message>` sends a best-effort native toast.
+- `manager alerts list|add|remove|explain|check --json` manages rules for agents. `check` is a
+  one-shot test: it primes sustain timers as though the condition already held, so a rule with
+  `for 30s` can be verified immediately. `manager notify <message>` sends a best-effort native
+  toast.
 
 ## Exports
 
