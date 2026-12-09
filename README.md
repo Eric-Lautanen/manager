@@ -64,8 +64,11 @@ values are `{"u":"Reason"}` in JSON. Process-supplied text is sanitized and leng
 
 ### Threshold alerts and the tray
 
-Right-click a process and choose **Alert on this process...** to pin a rule to that PID and
-start time. Rules live in `alerts.cfg`:
+Right-click a process and choose **Alert on this process...** (or use the command palette's
+"alert on selected process") to open the structured rule editor. Pick a scope (exact PID + start,
+all processes with this name, or the whole system), one of nine process metrics — CPU, memory,
+virtual memory, CPU time, disk read/write, threads, handles or age — plus eight system metrics,
+an above/below threshold, and hold/repeat timing. The generated rule is previewed before saving:
 
 ```text
 hot: cpu.total > 90 for 30s every 5m
@@ -74,7 +77,8 @@ chrome: proc:chrome.exe mem > 4g for 60s
 io: pid:1234@1765123200000 disk.read > 10m
 ```
 
-`for` is how long the condition must hold, `every` is the cooldown. Over (`>`) and under (`<`)
+Rules are stored in `alerts.cfg`. `for` is how long the condition must hold, `every` is the
+cooldown. Over (`>`) and under (`<`)
 both work; unsupported subjects are rejected at load time. `manager alerts explain <subject>`
 tells an agent what can be sampled, and `manager --source=fake:alert alerts check --json`
 fires a deterministic rule for tests. Alerts appear as short-lived cards in the lower-right

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — structured alert editor
+
+- Replaced the raw rule line with a proper form: editable rule name, three target scopes
+  (exact PID + start, all processes with this name, whole system), a 9-metric process grid
+  (+8 system metrics), above/below toggle, threshold with unit hint, and hold/repeat presets.
+- Keyboard-first: `Tab` cycles fields, `Left/Right` changes the focused choice, digits 1–9 pick
+  a metric, typing edits the name/threshold, `Enter` saves, `Esc` cancels. Every field is also
+  clickable. A live rule preview and inline validation errors show what will be saved.
+- Added "alert on selected process" to the command palette. `--render ... alertedit` gives a
+  deterministic headless render of the editor for visual checks.
+
 ## Unreleased — tray and threshold notifications
 
 - Windows system tray icon with Open / Pause updates / Quit menu, left-click to reveal the

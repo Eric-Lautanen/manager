@@ -226,6 +226,209 @@ struct AlertToast {
     start: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlertScope {
+    ThisProcess,
+    AllNamed,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlertField {
+    Name,
+    Scope,
+    Metric,
+    Op,
+    Threshold,
+    Sustain,
+    Cooldown,
+}
+
+struct AlertMetricOption {
+    label: &'static str,
+    subject: &'static str,
+    default: &'static str,
+    unit: &'static str,
+}
+
+/// Everything the samplers can actually produce today. Per-process network and
+/// GPU are deliberately absent — the rule parser rejects them too.
+const PROCESS_ALERT_METRICS: [AlertMetricOption; 9] = [
+    AlertMetricOption {
+        label: "CPU %",
+        subject: "cpu",
+        default: "80",
+        unit: "%",
+    },
+    AlertMetricOption {
+        label: "Memory",
+        subject: "mem",
+        default: "500m",
+        unit: "B",
+    },
+    AlertMetricOption {
+        label: "Virtual memory",
+        subject: "mem.virtual",
+        default: "2g",
+        unit: "B",
+    },
+    AlertMetricOption {
+        label: "CPU time",
+        subject: "cpu.time",
+        default: "60",
+        unit: "s",
+    },
+    AlertMetricOption {
+        label: "Disk read",
+        subject: "disk.read",
+        default: "10m",
+        unit: "B/s",
+    },
+    AlertMetricOption {
+        label: "Disk write",
+        subject: "disk.write",
+        default: "10m",
+        unit: "B/s",
+    },
+    AlertMetricOption {
+        label: "Threads",
+        subject: "threads",
+        default: "1000",
+        unit: "",
+    },
+    AlertMetricOption {
+        label: "Handles",
+        subject: "handles",
+        default: "10000",
+        unit: "",
+    },
+    AlertMetricOption {
+        label: "Age",
+        subject: "age",
+        default: "3600",
+        unit: "s",
+    },
+];
+
+const SYSTEM_ALERT_METRICS: [AlertMetricOption; 8] = [
+    AlertMetricOption {
+        label: "CPU total %",
+        subject: "cpu.total",
+        default: "90",
+        unit: "%",
+    },
+    AlertMetricOption {
+        label: "Memory used",
+        subject: "mem.used",
+        default: "12g",
+        unit: "B",
+    },
+    AlertMetricOption {
+        label: "Memory free",
+        subject: "mem.available",
+        default: "1g",
+        unit: "B",
+    },
+    AlertMetricOption {
+        label: "Swap used",
+        subject: "swap.used",
+        default: "1g",
+        unit: "B",
+    },
+    AlertMetricOption {
+        label: "Disk read",
+        subject: "disk.read",
+        default: "10m",
+        unit: "B/s",
+    },
+    AlertMetricOption {
+        label: "Disk write",
+        subject: "disk.write",
+        default: "10m",
+        unit: "B/s",
+    },
+    AlertMetricOption {
+        label: "Net receive",
+        subject: "net.rx",
+        default: "10m",
+        unit: "B/s",
+    },
+    AlertMetricOption {
+        label: "Net send",
+        subject: "net.tx",
+        default: "10m",
+        unit: "B/s",
+    },
+];
+
+const ALERT_DURATIONS: [&str; 7] = ["off", "10s", "30s", "1m", "2m", "5m", "15m"];
+
+#[derive(Clone, Debug)]
+struct AlertEditor {
+    name: String,
+    scope: AlertScope,
+    pid: u32,
+    start: i64,
+    process_name: String,
+    metric: usize,
+    op: crate::alert::Op,
+    threshold: String,
+    sustain: usize,
+    cooldown: usize,
+    focus: AlertField,
+    error: Option<String>,
+}
+
+impl AlertEditor {
+    fn metrics(&self) -> &'static [AlertMetricOption] {
+        if self.scope == AlertScope::System {
+            &SYSTEM_ALERT_METRICS
+        } else {
+            &PROCESS_ALERT_METRICS
+        }
+    }
+
+    fn subject(&self) -> String {
+        let metric = self.metrics()[self.metric].subject;
+        match self.scope {
+            AlertScope::System => metric.to_owned(),
+            AlertScope::ThisProcess => format!("pid:{}@{} {metric}", self.pid, self.start),
+            AlertScope::AllNamed => format!("proc:{} {metric}", self.process_name),
+        }
+    }
+
+    fn duration(&self) -> &'static str {
+        ALERT_DURATIONS[self.sustain]
+    }
+
+    fn cooldown(&self) -> &'static str {
+        ALERT_DURATIONS[self.cooldown]
+    }
+
+    fn rule(&self) -> String {
+        let mut line = format!(
+            "{}: {} {} {}",
+            crate::model::sanitize(&self.name, 64),
+            self.subject(),
+            self.op,
+            self.threshold.trim()
+        );
+        if self.sustain > 0 {
+            line.push_str(&format!(" for {}", self.duration()));
+        }
+        if self.cooldown > 0 {
+            line.push_str(&format!(" every {}", self.cooldown()));
+        }
+        line
+    }
+
+    fn set_metric(&mut self, index: usize) {
+        let metrics = self.metrics();
+        self.metric = index.min(metrics.len() - 1);
+        self.threshold = metrics[self.metric].default.to_owned();
+    }
+}
+
 const MENU_ITEM_H: f32 = 28.0;
 const FOOTER_LABELS: [&str; 4] = ["Help", "About", "Theme", "Settings"];
 
@@ -320,6 +523,7 @@ enum PaletteAction {
     ServicesTab,
     ToggleOnlyMine,
     ToggleHideSystem,
+    AlertSelected,
 }
 
 const PALETTE: &[(&str, PaletteAction)] = &[
@@ -335,6 +539,7 @@ const PALETTE: &[(&str, PaletteAction)] = &[
     ("services tab", PaletteAction::ServicesTab),
     ("show only my processes", PaletteAction::ToggleOnlyMine),
     ("hide system processes", PaletteAction::ToggleHideSystem),
+    ("alert on selected process", PaletteAction::AlertSelected),
     ("refresh now", PaletteAction::Refresh),
     ("pause / resume updates", PaletteAction::Pause),
     ("next sort column", PaletteAction::NextSort),
@@ -488,8 +693,7 @@ pub struct App {
     alerts_fired: Vec<crate::alert::Fired>,
     toasts: Vec<AlertToast>,
     /// Text of the per-process alert rule being edited, plus an inline error.
-    alert_edit: Option<String>,
-    alert_edit_error: Option<String>,
+    alert_edit: Option<AlertEditor>,
     session: Session,
     start_minimized: bool,
     minimized_once: bool,
@@ -624,7 +828,6 @@ impl App {
             alerts_fired: Vec::new(),
             toasts: Vec::new(),
             alert_edit: None,
-            alert_edit_error: None,
             session,
             start_minimized: settings.start_minimized,
             minimized_once: false,
@@ -1224,6 +1427,16 @@ impl App {
             PaletteAction::Refresh => self
                 .refresh
                 .store(true, std::sync::atomic::Ordering::Relaxed),
+            PaletteAction::AlertSelected => {
+                let id = self
+                    .selection
+                    .or_else(|| self.rows().first().map(|r| r.process.id));
+                if let Some(id) = id {
+                    self.open_alert_editor(id);
+                } else {
+                    self.set_notice("select a process first");
+                }
+            }
             PaletteAction::Pause => self.paused = !self.paused,
             PaletteAction::Help => self.show_help = !self.show_help,
             PaletteAction::WhySlow => self.show_slow = !self.show_slow,
@@ -1313,11 +1526,131 @@ impl App {
             .collect()
     }
 
+    fn open_alert_editor(&mut self, id: crate::model::ProcessId) {
+        let p = self.snapshot.find(&id);
+        let (pid, start, name) = match p {
+            Some(p) => (p.id.pid, p.id.start, p.display_name()),
+            None => (0, self.snapshot.taken_at_wall, "process".to_owned()),
+        };
+        let base = crate::model::sanitize(&name, 24)
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>();
+        self.alert_edit = Some(AlertEditor {
+            name: format!("{}-cpu", if base.is_empty() { "process" } else { &base }),
+            scope: AlertScope::ThisProcess,
+            pid,
+            start,
+            process_name: crate::model::sanitize(&name, 64),
+            metric: 0,
+            op: crate::alert::Op::Greater,
+            threshold: PROCESS_ALERT_METRICS[0].default.to_owned(),
+            sustain: 0,
+            cooldown: 3, // 1 m
+            focus: AlertField::Metric,
+            error: None,
+        });
+    }
+
     fn alert_edit_rect(&self) -> Rect {
         let s = self.scale;
-        let w = (520.0 * s).min(self.width - 24.0 * s).max(260.0 * s);
-        let h = 164.0 * s;
+        let w = (600.0 * s).min(self.width - 24.0 * s).max(260.0 * s);
+        let h = (460.0 * s).min(self.height - 40.0 * s).max(300.0 * s);
         Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
+    }
+
+    /// Hit rects for every editable field, in the same order the panel paints
+    /// them. `usize` is the option index for choice fields, otherwise zero.
+    fn alert_edit_fields(&self) -> Vec<(Rect, AlertField, usize)> {
+        let Some(editor) = &self.alert_edit else {
+            return Vec::new();
+        };
+        let s = self.scale;
+        let r = self.alert_edit_rect();
+        let x = r.x + 14.0 * s;
+        let inner = r.w - 28.0 * s;
+        let row_h = 26.0 * s;
+        let gap = 6.0 * s;
+        let mut y = r.y + panel::HEADER_H * s + 8.0 * s;
+        let mut out = Vec::new();
+        out.push((Rect::new(x, y, inner, row_h), AlertField::Name, 0));
+        y += 32.0 * s + 20.0 * s;
+        let choice_w = (inner - 2.0 * gap) / 3.0;
+        for index in 0..3 {
+            out.push((
+                Rect::new(x + index as f32 * (choice_w + gap), y, choice_w, row_h),
+                AlertField::Scope,
+                index,
+            ));
+        }
+        y += 32.0 * s + 20.0 * s;
+        let metrics = editor.metrics();
+        for index in 0..metrics.len() {
+            let col = (index % 3) as f32;
+            let row = (index / 3) as f32;
+            out.push((
+                Rect::new(
+                    x + col * (choice_w + gap),
+                    y + row * (row_h + gap),
+                    choice_w,
+                    row_h,
+                ),
+                AlertField::Metric,
+                index,
+            ));
+        }
+        y += metrics.len().div_ceil(3) as f32 * (row_h + gap) + 8.0 * s;
+        y += 20.0 * s;
+        let op_w = 104.0 * s;
+        out.push((Rect::new(x, y, op_w, row_h), AlertField::Op, 0));
+        out.push((Rect::new(x + op_w + gap, y, op_w, row_h), AlertField::Op, 1));
+        let tx = x + 2.0 * (op_w + gap);
+        out.push((
+            Rect::new(tx, y, inner - 2.0 * (op_w + gap) - 56.0 * s, row_h),
+            AlertField::Threshold,
+            0,
+        ));
+        y += 32.0 * s + 20.0 * s;
+        let duration_w = (inner - gap) / 2.0;
+        out.push((Rect::new(x, y, duration_w, row_h), AlertField::Sustain, 0));
+        out.push((
+            Rect::new(x + duration_w + gap, y, duration_w, row_h),
+            AlertField::Cooldown,
+            0,
+        ));
+        out
+    }
+
+    fn alert_click_field(&mut self, field: AlertField, index: usize) {
+        let Some(editor) = self.alert_edit.as_mut() else {
+            return;
+        };
+        editor.focus = field;
+        editor.error = None;
+        match field {
+            AlertField::Scope => {
+                editor.scope = match index {
+                    0 => AlertScope::ThisProcess,
+                    1 => AlertScope::AllNamed,
+                    _ => AlertScope::System,
+                };
+                if editor.metric >= editor.metrics().len() {
+                    editor.set_metric(0);
+                }
+            }
+            AlertField::Metric => editor.set_metric(index),
+            AlertField::Op => {
+                editor.op = if index == 0 {
+                    crate::alert::Op::Greater
+                } else {
+                    crate::alert::Op::Less
+                }
+            }
+            AlertField::Sustain => editor.sustain = (editor.sustain + 1) % ALERT_DURATIONS.len(),
+            AlertField::Cooldown => editor.cooldown = (editor.cooldown + 1) % ALERT_DURATIONS.len(),
+            AlertField::Name | AlertField::Threshold => {}
+        }
     }
 
     fn alert_edit_buttons(&self) -> Vec<(Rect, usize)> {
@@ -1335,17 +1668,25 @@ impl App {
     }
 
     fn apply_alert_edit(&mut self) {
-        let text = self.alert_edit.take().unwrap_or_default();
-        let parsed = match crate::alert::parse(&text) {
+        let Some(mut editor) = self.alert_edit.take() else {
+            return;
+        };
+        if editor.threshold.trim().is_empty() {
+            editor.error = Some("enter a threshold, e.g. 80 or 500m".to_owned());
+            self.alert_edit = Some(editor);
+            return;
+        }
+        let line = editor.rule();
+        let parsed = match crate::alert::parse(&line) {
             Ok(rules) if rules.len() == 1 => rules,
             Ok(_) => {
-                self.alert_edit = Some(text);
-                self.alert_edit_error = Some("enter exactly one rule".to_owned());
+                editor.error = Some("rule did not parse as a single condition".to_owned());
+                self.alert_edit = Some(editor);
                 return;
             }
             Err(error) => {
-                self.alert_edit = Some(text);
-                self.alert_edit_error = Some(error);
+                editor.error = Some(error);
+                self.alert_edit = Some(editor);
                 return;
             }
         };
@@ -1353,13 +1694,12 @@ impl App {
         rules.retain(|rule| rule.name != parsed[0].name);
         rules.push(parsed[0].clone());
         if let Err(error) = crate::alert::save_in(None, &rules) {
-            self.alert_edit = Some(text);
-            self.alert_edit_error = Some(error);
+            editor.error = Some(error);
+            self.alert_edit = Some(editor);
             return;
         }
         self.alert_rules = rules;
         self.alert_state = crate::alert::AlertState::default();
-        self.alert_edit_error = None;
         self.set_notice(&format!("alert '{}' saved", parsed[0].name));
     }
 
@@ -1427,18 +1767,7 @@ impl App {
                     host.clipboard_set(&p.id.pid.to_string());
                 }
             }
-            6 => {
-                let p = self.snapshot.find(&menu.id);
-                let rule = match p {
-                    Some(p) => format!(
-                        "proc-alert: pid:{}@{} cpu > 80 for 10s",
-                        p.id.pid, p.id.start
-                    ),
-                    None => "proc-alert: proc:name cpu > 80 for 10s".to_owned(),
-                };
-                self.alert_edit = Some(rule);
-                self.alert_edit_error = None;
-            }
+            6 => self.open_alert_editor(menu.id),
             _ => {}
         }
     }
@@ -1493,15 +1822,110 @@ impl App {
             return;
         }
         if self.alert_edit.is_some() {
+            const FIELDS: [AlertField; 7] = [
+                AlertField::Name,
+                AlertField::Scope,
+                AlertField::Metric,
+                AlertField::Op,
+                AlertField::Threshold,
+                AlertField::Sustain,
+                AlertField::Cooldown,
+            ];
             match key {
                 Key::Escape => self.close_overlay(),
-                Key::Backspace => {
-                    if let Some(text) = self.alert_edit.as_mut() {
-                        text.pop();
-                    }
-                    self.alert_edit_error = None;
-                }
                 Key::Enter => self.apply_alert_edit(),
+                Key::Tab => {
+                    if let Some(editor) = self.alert_edit.as_mut() {
+                        let at = FIELDS
+                            .iter()
+                            .position(|field| *field == editor.focus)
+                            .unwrap_or(0);
+                        let next = if mods.shift {
+                            (at + FIELDS.len() - 1) % FIELDS.len()
+                        } else {
+                            (at + 1) % FIELDS.len()
+                        };
+                        editor.focus = FIELDS[next];
+                    }
+                }
+                Key::Backspace => {
+                    if let Some(editor) = self.alert_edit.as_mut() {
+                        match editor.focus {
+                            AlertField::Name => {
+                                editor.name.pop();
+                            }
+                            AlertField::Threshold => {
+                                editor.threshold.pop();
+                            }
+                            _ => {}
+                        }
+                        editor.error = None;
+                    }
+                }
+                Key::Left | Key::Right | Key::Up | Key::Down => {
+                    let backwards = matches!(key, Key::Left | Key::Up);
+                    if let Some(editor) = self.alert_edit.as_mut() {
+                        match editor.focus {
+                            AlertField::Scope => {
+                                let current = match editor.scope {
+                                    AlertScope::ThisProcess => 0,
+                                    AlertScope::AllNamed => 1,
+                                    AlertScope::System => 2,
+                                };
+                                let next = (current + if backwards { 2 } else { 1 }) % 3;
+                                let scope = match next {
+                                    0 => AlertScope::ThisProcess,
+                                    1 => AlertScope::AllNamed,
+                                    _ => AlertScope::System,
+                                };
+                                editor.scope = scope;
+                                if editor.metric >= editor.metrics().len() {
+                                    editor.set_metric(0);
+                                }
+                            }
+                            AlertField::Metric => {
+                                let n = editor.metrics().len();
+                                editor.set_metric(
+                                    (editor.metric + if backwards { n - 1 } else { 1 }) % n,
+                                );
+                            }
+                            AlertField::Op => {
+                                editor.op = match editor.op {
+                                    crate::alert::Op::Greater if backwards => {
+                                        crate::alert::Op::Less
+                                    }
+                                    crate::alert::Op::Greater => crate::alert::Op::Less,
+                                    crate::alert::Op::Less if backwards => {
+                                        crate::alert::Op::Greater
+                                    }
+                                    crate::alert::Op::Less => crate::alert::Op::Greater,
+                                };
+                            }
+                            AlertField::Sustain => {
+                                let n = ALERT_DURATIONS.len();
+                                editor.sustain =
+                                    (editor.sustain + if backwards { n - 1 } else { 1 }) % n;
+                            }
+                            AlertField::Cooldown => {
+                                let n = ALERT_DURATIONS.len();
+                                editor.cooldown =
+                                    (editor.cooldown + if backwards { n - 1 } else { 1 }) % n;
+                            }
+                            AlertField::Name | AlertField::Threshold => {}
+                        }
+                        editor.error = None;
+                    }
+                }
+                Key::Char(c) if c.is_ascii_digit() => {
+                    if let Some(editor) = self.alert_edit.as_mut() {
+                        if editor.focus == AlertField::Metric {
+                            let index = c.to_digit(10).unwrap_or(1) as usize - 1;
+                            if index < editor.metrics().len() {
+                                editor.set_metric(index);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2387,10 +2811,7 @@ impl App {
             }
             Some(Overlay::Settings) => self.show_settings = false,
             Some(Overlay::Goto) => self.goto = None,
-            Some(Overlay::AlertRule) => {
-                self.alert_edit = None;
-                self.alert_edit_error = None;
-            }
+            Some(Overlay::AlertRule) => self.alert_edit = None,
             Some(Overlay::Palette) => self.palette_open = false,
             Some(Overlay::About) => self.show_about = false,
             Some(Overlay::Confirm) => self.pending = None,
@@ -2850,53 +3271,178 @@ impl App {
             }
             return;
         }
-        if self.alert_edit.is_some() {
+        if let Some(editor) = self.alert_edit.clone() {
             let s = self.scale;
             let r = self.alert_edit_rect();
+            let x = r.x + 14.0 * s;
+            let right = r.right() - 14.0 * s;
+            let top = r.y + panel::HEADER_H * s + 8.0 * s;
             let mut p = self.painter(&mut *canvas);
-            let y = p.panel(r, "Alert on this process") + 8.0 * s;
-            p.canvas.fill_rounded_rect(
-                Rect::new(r.x + 12.0 * s, y, r.w - 24.0 * s, 30.0 * s),
-                5.0 * s,
-                p.theme.bg,
-            );
-            let text = self.alert_edit.as_deref().unwrap_or("");
-            p.text(
-                &format!("{text}▌"),
-                r.x + 20.0 * s,
-                y + 20.0 * s,
-                11.0,
-                false,
-                p.theme.fg,
-            );
-            let hint = self
-                .alert_edit_error
-                .as_deref()
-                .unwrap_or("pid:1234@start cpu > 80 for 10s  |  mem, disk.read, threads, handles");
-            p.text(
-                &truncate(hint, 72),
-                r.x + 14.0 * s,
-                y + 42.0 * s,
-                9.5,
-                false,
-                if self.alert_edit_error.is_some() {
-                    p.theme.error
+            p.panel(r, "New alert rule");
+            let fields = self.alert_edit_fields();
+            let choice = |p: &mut Painter<'_>, rect: Rect, label: &str, on: bool, focus: bool| {
+                let tint = Color::rgba(
+                    p.theme.accent.r,
+                    p.theme.accent.g,
+                    p.theme.accent.b,
+                    if on { 70 } else { 0 },
+                );
+                p.canvas
+                    .fill_rounded_rect(rect, 5.0 * s, if on { tint } else { p.theme.sel });
+                if focus {
+                    p.canvas.fill_rect(
+                        Rect::new(rect.x, rect.bottom() - 2.0 * s, rect.w, 2.0 * s),
+                        p.theme.accent,
+                    );
+                }
+                p.text(
+                    label,
+                    rect.x + 9.0 * s,
+                    rect.y + 18.0 * s,
+                    10.0,
+                    on,
+                    if on { p.theme.fg } else { p.theme.muted },
+                );
+            };
+            let text_field = |p: &mut Painter<'_>, rect: Rect, text: &str, focus: bool| {
+                p.canvas.fill_rounded_rect(rect, 5.0 * s, p.theme.bg);
+                let shown = if focus {
+                    format!("{text}▌")
                 } else {
-                    p.theme.muted
-                },
+                    text.to_owned()
+                };
+                p.text(
+                    &truncate(&shown, 48),
+                    rect.x + 8.0 * s,
+                    rect.y + 18.0 * s,
+                    11.0,
+                    false,
+                    p.theme.fg,
+                );
+            };
+
+            // Name
+            text_field(
+                &mut p,
+                fields[0].0,
+                &editor.name,
+                editor.focus == AlertField::Name,
+            );
+            p.section(x, right, top + 32.0 * s, "TARGET");
+            let target_labels = ["This process", "All with this name", "Whole system"];
+            for ((rect, field, index), label) in fields[1..4].iter().zip(target_labels) {
+                let selected = matches!(
+                    index,
+                    0 if editor.scope == AlertScope::ThisProcess
+                ) || matches!(
+                    index,
+                    1 if editor.scope == AlertScope::AllNamed
+                ) || matches!(
+                    index,
+                    2 if editor.scope == AlertScope::System
+                );
+                choice(&mut p, *rect, label, selected, editor.focus == *field);
+            }
+            p.section(x, right, top + 84.0 * s, "WHAT TO WATCH");
+            let metric_count = editor.metrics().len();
+            for (rect, _, index) in fields[4..4 + metric_count].iter() {
+                let option = &editor.metrics()[*index];
+                choice(
+                    &mut p,
+                    *rect,
+                    option.label,
+                    *index == editor.metric,
+                    editor.focus == AlertField::Metric && *index == editor.metric,
+                );
+            }
+            p.section(x, right, top + 208.0 * s, "CONDITION");
+            let op_base = 4 + metric_count;
+            choice(
+                &mut p,
+                fields[op_base].0,
+                "Above >",
+                editor.op == crate::alert::Op::Greater,
+                editor.focus == AlertField::Op,
+            );
+            choice(
+                &mut p,
+                fields[op_base + 1].0,
+                "Below <",
+                editor.op == crate::alert::Op::Less,
+                editor.focus == AlertField::Op,
+            );
+            let threshold_rect = fields[op_base + 2].0;
+            text_field(
+                &mut p,
+                threshold_rect,
+                &editor.threshold,
+                editor.focus == AlertField::Threshold,
+            );
+            let unit = editor.metrics()[editor.metric].unit;
+            if !unit.is_empty() {
+                p.text(
+                    unit,
+                    threshold_rect.right() + 6.0 * s,
+                    threshold_rect.y + 18.0 * s,
+                    9.5,
+                    false,
+                    p.theme.muted,
+                );
+            }
+            p.section(x, right, top + 260.0 * s, "TIMING");
+            let timing = &fields[op_base + 3..];
+            choice(
+                &mut p,
+                timing[0].0,
+                &format!("Hold: {}", editor.duration()),
+                editor.sustain > 0,
+                editor.focus == AlertField::Sustain,
+            );
+            choice(
+                &mut p,
+                timing[1].0,
+                &format!("Repeat: {}", editor.cooldown()),
+                editor.cooldown > 0,
+                editor.focus == AlertField::Cooldown,
+            );
+            let preview = editor.rule();
+            p.text(
+                &truncate(&preview, 76),
+                x,
+                top + 330.0 * s,
+                10.0,
+                false,
+                p.theme.muted,
+            );
+            if let Some(error) = &editor.error {
+                p.text(
+                    &truncate(error, 76),
+                    x,
+                    top + 350.0 * s,
+                    10.0,
+                    false,
+                    p.theme.error,
+                );
+            }
+            p.text(
+                "Tab field  ·  Left/Right choose  ·  type to enter a value  ·  Enter save  ·  Esc cancel",
+                x,
+                top + 372.0 * s,
+                9.0,
+                false,
+                p.theme.muted,
             );
             for ((rect, _), label) in self
                 .alert_edit_buttons()
                 .into_iter()
-                .zip(["Save", "Cancel"])
+                .zip(["Save alert", "Cancel"])
             {
-                let hover = false;
-                p.row(rect, hover, false);
+                p.row(rect, false, false);
                 p.text(
                     label,
-                    rect.x + 16.0 * s,
+                    rect.x + 12.0 * s,
                     rect.y + 18.0 * s,
-                    11.0,
+                    10.5,
                     true,
                     p.theme.fg,
                 );
@@ -3154,15 +3700,24 @@ impl Handler for App {
                 }
             }
             Event::Text(text) => {
-                if self.alert_edit.is_some() {
+                if let Some(editor) = self.alert_edit.as_mut() {
                     for c in text.chars() {
-                        if !c.is_control() {
-                            if let Some(edit) = self.alert_edit.as_mut() {
-                                edit.push(c);
+                        if c.is_control() || c == '\n' {
+                            continue;
+                        }
+                        match editor.focus {
+                            AlertField::Name => {
+                                if editor.name.chars().count() < 48 {
+                                    editor.name.push(c);
+                                }
                             }
+                            AlertField::Threshold if editor.threshold.chars().count() < 24 => {
+                                editor.threshold.push(c);
+                            }
+                            _ => {}
                         }
                     }
-                    self.alert_edit_error = None;
+                    editor.error = None;
                 } else if let Some(goto) = self.goto.as_mut() {
                     for c in text.chars() {
                         if c.is_ascii_digit() {
@@ -3216,6 +3771,12 @@ impl Handler for App {
                     self.close_overlay();
                 } else if let Some(index) = confirm_clicked {
                     self.apply_confirmation(index == 0);
+                } else if let Some((_, field, index)) = self
+                    .alert_edit_fields()
+                    .into_iter()
+                    .find(|(r, _, _)| r.contains(point))
+                {
+                    self.alert_click_field(field, index);
                 } else if let Some((_, index)) = self
                     .alert_edit_buttons()
                     .into_iter()
@@ -4207,6 +4768,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let mut width = 1280usize;
     let mut height = 720usize;
     let mut alert_count = 0usize;
+    let mut alert_editor = false;
     for item in spec {
         if let Some(v) = item.strip_prefix("source=") {
             source_name = v.into();
@@ -4221,6 +4783,9 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         }
         if let Some(v) = item.strip_prefix("alerts=") {
             alert_count = v.parse().unwrap_or(0);
+        }
+        if item == "alertedit" {
+            alert_editor = true;
         }
         if !item.contains('=') {
             out = item.clone();
@@ -4276,6 +4841,9 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     app.sort = SortKey::Cpu;
     app.sort_ascending = false;
     app.selection = None;
+    if alert_editor {
+        app.open_alert_editor(crate::model::ProcessId::new(100, 2000));
+    }
     for _ in 0..alert_count.min(4) {
         app.toasts.push(AlertToast {
             message: "browser: cpu > 80% (now 95.0%)".to_owned(),
@@ -4724,17 +5292,36 @@ mod tests {
         assert_eq!(app.settings.hide_system, app.hide_system);
     }
 
+    fn editor(name: &str, metric: usize) -> AlertEditor {
+        AlertEditor {
+            name: name.to_owned(),
+            scope: AlertScope::ThisProcess,
+            pid: 100,
+            start: 2000,
+            process_name: "browser".to_owned(),
+            metric,
+            op: crate::alert::Op::Greater,
+            threshold: PROCESS_ALERT_METRICS[metric].default.to_owned(),
+            sustain: 0,
+            cooldown: 3,
+            focus: AlertField::Metric,
+            error: None,
+        }
+    }
+
     #[test]
     fn alert_editor_persists_a_rule_and_reloads_it() {
         let mut app = app();
-        app.alert_edit = Some("unit: cpu.total > 1 for 1s".to_owned());
+        let mut edit = editor("unit", 0);
+        edit.threshold = "1".to_owned();
+        app.alert_edit = Some(edit);
         app.apply_alert_edit();
-        assert!(app.alert_edit_error.is_none());
+        assert!(app.alert_edit.is_none());
         let rules = crate::alert::load_in(None).unwrap();
         assert!(rules.iter().any(|rule| rule.name == "unit"));
         assert!(app.alert_rules.iter().any(|rule| rule.name == "unit"));
         // The same name is replaced, not duplicated.
-        app.alert_edit = Some("unit: cpu.total > 2".to_owned());
+        app.alert_edit = Some(editor("unit", 0));
         app.apply_alert_edit();
         let rules = crate::alert::load_in(None).unwrap();
         assert_eq!(rules.iter().filter(|rule| rule.name == "unit").count(), 1);
@@ -4743,13 +5330,16 @@ mod tests {
     #[test]
     fn alert_editor_shows_inline_errors() {
         let mut app = app();
-        app.alert_edit = Some("bad: bogus > 5".to_owned());
+        let mut edit = editor("bad", 0);
+        edit.threshold.clear();
+        app.alert_edit = Some(edit);
         app.apply_alert_edit();
-        assert!(app.alert_edit.is_some());
-        assert!(app.alert_edit_error.is_some());
-        app.alert_edit = Some("two: cpu.total > 1\nmore: cpu.total > 2".to_owned());
+        assert!(app.alert_edit.is_some_and(|e| e.error.is_some()));
+        let mut edit = editor("bad", 0);
+        edit.threshold = "not-a-number".to_owned();
+        app.alert_edit = Some(edit);
         app.apply_alert_edit();
-        assert!(app.alert_edit_error.is_some());
+        assert!(app.alert_edit.is_some_and(|e| e.error.is_some()));
     }
 
     #[test]
@@ -4763,9 +5353,40 @@ mod tests {
         });
         let mut host = NullHost::default();
         app.run_menu_action(6, &mut host);
-        let rule = app.alert_edit.as_deref().unwrap();
+        let edit = app.alert_edit.as_ref().unwrap();
+        let rule = edit.rule();
         assert!(rule.contains(&format!("pid:{}@{}", id.pid, id.start)));
         assert!(rule.contains("cpu > 80"));
+    }
+
+    #[test]
+    fn alert_editor_covers_more_than_cpu_and_all_fields_round_trip() {
+        let mut edit = editor("io", 4);
+        edit.op = crate::alert::Op::Less;
+        edit.sustain = 2; // 30s
+        edit.cooldown = 5; // 5m
+        let line = edit.rule();
+        assert!(
+            line.contains("disk.read < 10m for 30s every 5m"),
+            "unexpected rule: {line}"
+        );
+        assert!(crate::alert::parse(&line).is_ok());
+        edit.scope = AlertScope::System;
+        assert!(edit.rule().contains("disk.read <"));
+        edit.scope = AlertScope::AllNamed;
+        assert!(edit.rule().contains("proc:browser disk.read <"));
+        // The metric catalogue is what the panel offers; every entry must parse.
+        for (index, _) in PROCESS_ALERT_METRICS.iter().enumerate() {
+            let line = editor("all", index).rule();
+            assert!(crate::alert::parse(&line).is_ok(), "bad metric: {line}");
+        }
+        for metric in SYSTEM_ALERT_METRICS {
+            let mut edit = editor("all", 0);
+            edit.scope = AlertScope::System;
+            edit.metric = 0;
+            let line = format!("all: {} > {}", metric.subject, metric.default);
+            assert!(crate::alert::parse(&line).is_ok(), "bad subject: {line}");
+        }
     }
 
     #[test]

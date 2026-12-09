@@ -534,6 +534,18 @@ icons remain unimplemented and are documented as such.
 - `Fired` carries the observed value, operator, threshold, PID and start. The CLI JSON check
   exposes all of them; the in-app card is clickable and selects by PID + start.
 
+**Editor decisions**
+- The first editor was a raw `alerts.cfg` line. Agents were comfortable with it but it was not
+  a good GUI: users had to know the grammar, and CPU was the only obvious metric. Replaced it
+  with a structured form: rule name, target scope, a grid of all sampled process metrics
+  (plus system equivalents), operator, threshold with unit hint, and hold/repeat presets.
+  A live preview shows the exact config line and validation errors are inline.
+- Keyboard-first as everywhere else: `Tab` cycles fields, arrows change the focused choice,
+  digits 1–9 pick a metric, typing edits name/threshold, `Enter` saves, `Esc` cancels. The
+  command palette gained "alert on selected process". Every field is also clickable.
+- The form only offers metrics the samplers actually produce, so it cannot create a rule that
+  silently never fires. `manager alerts explain` covers the CLI side of the same promise.
+
 **Delivery decisions**
 - In-app lower-right cards are the default (`notifications = true`, ~7 s, max 4, click to
   dismiss/select). Native toasts are opt-in (`native_notifications = false`) because
