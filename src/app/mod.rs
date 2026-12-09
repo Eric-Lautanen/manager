@@ -6263,6 +6263,19 @@ mod tests {
     }
 
     #[test]
+    fn all_seven_tabs_fit_at_the_default_width() {
+        let app = app();
+        let names = tab_names();
+        let lay = crate::ui::titlebar::layout(&app.fonts, &names, 740.0, 1.0);
+        assert_eq!(
+            lay.tabs.len(),
+            7,
+            "the Alerts tab must be visible by default"
+        );
+        assert!(lay.search.w >= 56.0, "filter box must stay usable");
+    }
+
+    #[test]
     fn stale_session_geometry_is_ignored() {
         let old = "geometry_version=1\ntab=2\nsort=1\nx=729\ny=0\nwidth=1280\nheight=720\nmaximized=false\n";
         let s = parse_session(old);

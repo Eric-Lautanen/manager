@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — narrower filter
+
+- Title-bar filter box narrowed (180 → 140 px, with a tighter width cap) so all seven tabs —
+  including **Alerts** — fit at the new 740 px default width. Added a regression test.
+- Golden re-baselined for the narrower filter.
+
 ## Unreleased — shorter dynamic default
 
 - Default dynamic height capped at **800 px** instead of 900 (width follows at `height - 60`, so

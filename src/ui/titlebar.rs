@@ -18,7 +18,7 @@ use crate::{
 pub const HEIGHT: f32 = 34.0;
 /// Width of one window button (minimize / maximize / close), logical px.
 const BTN_W: f32 = 44.0;
-const SEARCH_W: f32 = 180.0;
+const SEARCH_W: f32 = 140.0;
 const SEARCH_GAP: f32 = 8.0;
 const TAB_H: f32 = 24.0;
 const TAB_MAX_W: f32 = 180.0;
@@ -72,7 +72,7 @@ pub fn layout(fonts: &FontSystem, names: &[(String, bool)], width: f32, scale: f
     let bar_h = HEIGHT * scale;
     let size = 12.0 * scale;
     let cluster_x = width - 4.0 * BTN_W * scale;
-    let search_w = (SEARCH_W * scale).min((width * 0.30).max(60.0));
+    let search_w = (SEARCH_W * scale).min((width * 0.24).max(56.0));
     let search_x = (cluster_x - SEARCH_GAP * scale - search_w).max(0.0);
     let search = Rect::new(
         search_x,
