@@ -363,6 +363,28 @@ const SYSTEM_ALERT_METRICS: [AlertMetricOption; 8] = [
 
 const ALERT_DURATIONS: [&str; 7] = ["off", "10s", "30s", "1m", "2m", "5m", "15m"];
 
+/// One shared layout for the alert editor. Painting and hit-testing both read
+/// it, so section captions can never drift from the rows they label.
+#[derive(Clone, Debug)]
+struct AlertEditLayout {
+    panel: Rect,
+    name: Rect,
+    scopes: Vec<Rect>,
+    metrics: Vec<Rect>,
+    ops: Vec<Rect>,
+    threshold: Rect,
+    durations: Vec<Rect>,
+    caption_target: f32,
+    caption_metrics: f32,
+    caption_condition: f32,
+    caption_timing: f32,
+    preview_y: f32,
+    error_y: f32,
+    hint_y: f32,
+    show_hint: bool,
+    buttons: Vec<(Rect, usize)>,
+}
+
 #[derive(Clone, Debug)]
 struct AlertEditor {
     name: String,
@@ -1590,69 +1612,114 @@ impl App {
     fn alert_edit_rect(&self) -> Rect {
         let s = self.scale;
         let w = (600.0 * s).min(self.width - 24.0 * s).max(260.0 * s);
-        let h = (460.0 * s).min((self.height - 40.0 * s).max(120.0 * s));
+        let h = (520.0 * s).min((self.height - 40.0 * s).max(120.0 * s));
         Rect::new((self.width - w) / 2.0, (self.height - h) / 2.0, w, h)
+    }
+
+    /// Generous, fixed row positions: every section caption gets a clear gap
+    /// above its rows, and the preview / hint / buttons never collide.
+    fn alert_layout(&self) -> Option<AlertEditLayout> {
+        let editor = self.alert_edit.as_ref()?;
+        let s = self.scale;
+        let panel = self.alert_edit_rect();
+        let x = panel.x + 14.0 * s;
+        let inner = panel.w - 28.0 * s;
+        let row_h = 26.0 * s;
+        let gap = 6.0 * s;
+        let choice_w = (inner - 2.0 * gap) / 3.0;
+        let top = panel.y + panel::HEADER_H * s + 8.0 * s;
+
+        let name = Rect::new(x, top, inner, row_h);
+        let scopes_y = top + 66.0 * s;
+        let scopes = (0..3)
+            .map(|i| Rect::new(x + i as f32 * (choice_w + gap), scopes_y, choice_w, row_h))
+            .collect();
+        let metrics_y = top + 130.0 * s;
+        let metrics = (0..editor.metrics().len())
+            .map(|i| {
+                Rect::new(
+                    x + (i % 3) as f32 * (choice_w + gap),
+                    metrics_y + (i / 3) as f32 * (row_h + gap),
+                    choice_w,
+                    row_h,
+                )
+            })
+            .collect();
+        let condition_y = top + 258.0 * s;
+        let op_w = 104.0 * s;
+        let ops = vec![
+            Rect::new(x, condition_y, op_w, row_h),
+            Rect::new(x + op_w + gap, condition_y, op_w, row_h),
+        ];
+        let threshold = Rect::new(
+            x + 2.0 * (op_w + gap),
+            condition_y,
+            inner - 2.0 * (op_w + gap) - 56.0 * s,
+            row_h,
+        );
+        let duration_y = top + 322.0 * s;
+        let duration_w = (inner - gap) / 2.0;
+        let durations = vec![
+            Rect::new(x, duration_y, duration_w, row_h),
+            Rect::new(x + duration_w + gap, duration_y, duration_w, row_h),
+        ];
+        let button_w = 96.0 * s;
+        let button_h = 28.0 * s;
+        let button_y = panel.bottom() - button_h - 12.0 * s;
+        let buttons = vec![
+            (
+                Rect::new(panel.x + 16.0 * s, button_y, button_w, button_h),
+                0,
+            ),
+            (
+                Rect::new(
+                    panel.x + 16.0 * s + button_w + 8.0 * s,
+                    button_y,
+                    button_w,
+                    button_h,
+                ),
+                1,
+            ),
+        ];
+        Some(AlertEditLayout {
+            panel,
+            name,
+            scopes,
+            metrics,
+            ops,
+            threshold,
+            durations,
+            caption_target: top + 42.0 * s,
+            caption_metrics: top + 110.0 * s,
+            caption_condition: top + 238.0 * s,
+            caption_timing: top + 302.0 * s,
+            preview_y: top + 368.0 * s,
+            error_y: top + 388.0 * s,
+            hint_y: top + 410.0 * s,
+            show_hint: panel.h >= 520.0 * s,
+            buttons,
+        })
     }
 
     /// Hit rects for every editable field, in the same order the panel paints
     /// them. `usize` is the option index for choice fields, otherwise zero.
     fn alert_edit_fields(&self) -> Vec<(Rect, AlertField, usize)> {
-        let Some(editor) = &self.alert_edit else {
+        let Some(layout) = self.alert_layout() else {
             return Vec::new();
         };
-        let s = self.scale;
-        let r = self.alert_edit_rect();
-        let x = r.x + 14.0 * s;
-        let inner = r.w - 28.0 * s;
-        let row_h = 26.0 * s;
-        let gap = 6.0 * s;
-        let mut y = r.y + panel::HEADER_H * s + 8.0 * s;
-        let mut out = Vec::new();
-        out.push((Rect::new(x, y, inner, row_h), AlertField::Name, 0));
-        y += 32.0 * s + 20.0 * s;
-        let choice_w = (inner - 2.0 * gap) / 3.0;
-        for index in 0..3 {
-            out.push((
-                Rect::new(x + index as f32 * (choice_w + gap), y, choice_w, row_h),
-                AlertField::Scope,
-                index,
-            ));
+        let mut out = vec![(layout.name, AlertField::Name, 0)];
+        for (index, rect) in layout.scopes.iter().enumerate() {
+            out.push((*rect, AlertField::Scope, index));
         }
-        y += 32.0 * s + 20.0 * s;
-        let metrics = editor.metrics();
-        for index in 0..metrics.len() {
-            let col = (index % 3) as f32;
-            let row = (index / 3) as f32;
-            out.push((
-                Rect::new(
-                    x + col * (choice_w + gap),
-                    y + row * (row_h + gap),
-                    choice_w,
-                    row_h,
-                ),
-                AlertField::Metric,
-                index,
-            ));
+        for (index, rect) in layout.metrics.iter().enumerate() {
+            out.push((*rect, AlertField::Metric, index));
         }
-        y += metrics.len().div_ceil(3) as f32 * (row_h + gap) + 8.0 * s;
-        y += 20.0 * s;
-        let op_w = 104.0 * s;
-        out.push((Rect::new(x, y, op_w, row_h), AlertField::Op, 0));
-        out.push((Rect::new(x + op_w + gap, y, op_w, row_h), AlertField::Op, 1));
-        let tx = x + 2.0 * (op_w + gap);
-        out.push((
-            Rect::new(tx, y, inner - 2.0 * (op_w + gap) - 56.0 * s, row_h),
-            AlertField::Threshold,
-            0,
-        ));
-        y += 32.0 * s + 20.0 * s;
-        let duration_w = (inner - gap) / 2.0;
-        out.push((Rect::new(x, y, duration_w, row_h), AlertField::Sustain, 0));
-        out.push((
-            Rect::new(x + duration_w + gap, y, duration_w, row_h),
-            AlertField::Cooldown,
-            0,
-        ));
+        for (index, rect) in layout.ops.iter().enumerate() {
+            out.push((*rect, AlertField::Op, index));
+        }
+        out.push((layout.threshold, AlertField::Threshold, 0));
+        out.push((layout.durations[0], AlertField::Sustain, 0));
+        out.push((layout.durations[1], AlertField::Cooldown, 0));
         out
     }
 
@@ -1687,17 +1754,9 @@ impl App {
     }
 
     fn alert_edit_buttons(&self) -> Vec<(Rect, usize)> {
-        let Some((r, Overlay::AlertRule)) = self.overlay_rect() else {
-            return Vec::new();
-        };
-        let s = self.scale;
-        let w = 96.0 * s;
-        let h = 28.0 * s;
-        let y = r.bottom() - h - 12.0 * s;
-        vec![
-            (Rect::new(r.x + 16.0 * s, y, w, h), 0),
-            (Rect::new(r.x + 16.0 * s + w + 8.0 * s, y, w, h), 1),
-        ]
+        self.alert_layout()
+            .map(|layout| layout.buttons)
+            .unwrap_or_default()
     }
 
     fn apply_alert_edit(&mut self) {
@@ -3321,10 +3380,12 @@ impl App {
         }
         if let Some(editor) = self.alert_edit.clone() {
             let s = self.scale;
-            let r = self.alert_edit_rect();
+            let Some(layout) = self.alert_layout() else {
+                return;
+            };
+            let r = layout.panel;
             let x = r.x + 14.0 * s;
             let right = r.right() - 14.0 * s;
-            let top = r.y + panel::HEADER_H * s + 8.0 * s;
             let mut p = self.painter(&mut *canvas);
             p.panel(r, "New alert rule");
             let fields = self.alert_edit_fields();
@@ -3376,7 +3437,7 @@ impl App {
                 &editor.name,
                 editor.focus == AlertField::Name,
             );
-            p.section(x, right, top + 32.0 * s, "TARGET");
+            p.section(x, right, layout.caption_target, "TARGET");
             let target_labels = ["This process", "All with this name", "Whole system"];
             for ((rect, field, index), label) in fields[1..4].iter().zip(target_labels) {
                 let selected = matches!(
@@ -3391,7 +3452,7 @@ impl App {
                 );
                 choice(&mut p, *rect, label, selected, editor.focus == *field);
             }
-            p.section(x, right, top + 84.0 * s, "WHAT TO WATCH");
+            p.section(x, right, layout.caption_metrics, "WHAT TO WATCH");
             let metric_count = editor.metrics().len();
             for (rect, _, index) in fields[4..4 + metric_count].iter() {
                 let option = &editor.metrics()[*index];
@@ -3403,7 +3464,7 @@ impl App {
                     editor.focus == AlertField::Metric && *index == editor.metric,
                 );
             }
-            p.section(x, right, top + 208.0 * s, "CONDITION");
+            p.section(x, right, layout.caption_condition, "CONDITION");
             let op_base = 4 + metric_count;
             choice(
                 &mut p,
@@ -3437,7 +3498,7 @@ impl App {
                     p.theme.muted,
                 );
             }
-            p.section(x, right, top + 260.0 * s, "TIMING");
+            p.section(x, right, layout.caption_timing, "TIMING");
             let timing = &fields[op_base + 3..];
             choice(
                 &mut p,
@@ -3457,7 +3518,7 @@ impl App {
             p.text(
                 &truncate(&preview, 76),
                 x,
-                top + 330.0 * s,
+                layout.preview_y,
                 10.0,
                 false,
                 p.theme.muted,
@@ -3466,7 +3527,7 @@ impl App {
                 p.text(
                     &truncate(error, 76),
                     x,
-                    top + 350.0 * s,
+                    layout.error_y,
                     10.0,
                     false,
                     p.theme.error,
@@ -3474,11 +3535,11 @@ impl App {
             }
             // On short windows the hint would collide with the action buttons;
             // the same keys are in F1 help and the README.
-            if r.h >= 460.0 * s {
+            if layout.show_hint {
                 p.text(
                     "Tab field  ·  Left/Right choose  ·  type to enter a value  ·  Enter save  ·  Esc cancel",
                     x,
-                    top + 372.0 * s,
+                    layout.hint_y,
                     9.0,
                     false,
                     p.theme.muted,
@@ -3813,7 +3874,29 @@ impl Handler for App {
                         .into_iter()
                         .position(|r| r.contains(point))
                 });
-                if let Some(Some(index)) = toast_clicked {
+                if self.menu.is_some() {
+                    // A process context menu is modal. While it is open the
+                    // pointer cannot reach rows, the footer, the title bar or
+                    // another popup behind it; only menu items and the close
+                    // button act, and any click outside dismisses it.
+                    if close_clicked {
+                        self.close_overlay();
+                    } else if button == MouseButton::Left {
+                        if let Some((_, index)) = self
+                            .menu_rects()
+                            .into_iter()
+                            .find(|(r, _)| r.contains(point))
+                        {
+                            self.run_menu_action(index, host);
+                        } else if !self.menu_panel_rect().is_some_and(|r| r.contains(point)) {
+                            self.menu = None;
+                            self.hover_menu = None;
+                        }
+                    } else if !self.menu_panel_rect().is_some_and(|r| r.contains(point)) {
+                        self.menu = None;
+                        self.hover_menu = None;
+                    }
+                } else if let Some(Some(index)) = toast_clicked {
                     let toast = self.toasts.remove(index);
                     // Clicking a toast reveals the process that caused it, using
                     // pid + start time so a reused PID cannot select the wrong one.
@@ -3859,19 +3942,6 @@ impl Handler for App {
                         self.run_settings_action(index);
                     } else if !self.settings_panel_rect().contains(point) {
                         self.show_settings = false;
-                    }
-                } else if !in_chrome && self.menu.is_some() {
-                    if button == MouseButton::Left {
-                        if let Some((_, index)) = self
-                            .menu_rects()
-                            .into_iter()
-                            .find(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
-                        {
-                            self.run_menu_action(index, host);
-                        } else if !self.menu_panel_rect().is_some_and(|r| r.contains(point)) {
-                            self.menu = None;
-                            self.hover_menu = None;
-                        }
                     }
                 } else if !in_chrome && overlay.is_some() && inside {
                     // A popup with no mouse controls absorbs clicks on its body.
@@ -3980,68 +4050,82 @@ impl Handler for App {
                 self.mouse_idle_ticks = 0;
                 self.mouse_x = x;
                 self.mouse_y = y;
-                self.tip_target = self.tooltip_at(x, y);
-                self.tip_delay = 10;
-                self.tip_text = None;
                 if self.menu.is_some() {
+                    let point = crate::gfx::geom::Point { x, y };
                     self.hover_menu = self
                         .menu_rects()
                         .iter()
-                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }));
-                }
-                self.settings_hover = if self.show_settings {
-                    self.settings_rects()
-                        .iter()
-                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
+                        .position(|(r, _)| r.contains(point));
+                    self.hover_close = self.overlay_close_rect().is_some_and(|r| r.contains(point));
+                    // Everything behind the menu stays inert.
+                    self.tip_target = None;
+                    self.tip_text = None;
+                    self.settings_hover = None;
+                    self.hover_confirm = None;
+                    self.footer_hover = None;
+                    self.hover_title = None;
+                    self.hover_list = false;
+                    self.hover_row = None;
+                    self.scroll_drag = false;
                 } else {
-                    None
-                };
-                self.hover_close = self
-                    .overlay_close_rect()
-                    .is_some_and(|r| r.contains(crate::gfx::geom::Point { x, y }));
-                self.hover_confirm = self
-                    .confirm_rects()
-                    .iter()
-                    .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }));
-                self.footer_hover = if y >= self.height - FOOTER_H * self.scale {
-                    self.footer_rects()
-                        .iter()
-                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
-                } else {
-                    None
-                };
-                let (list_top, list_row_h, _) = self.list_geometry();
-                if self.scroll_drag {
-                    let track_h = (self.height - FOOTER_H * self.scale - list_top).max(0.0);
-                    let (_, thumb_h) = self.scrollbar_thumb(list_top);
-                    let span = (track_h - thumb_h).max(1.0);
-                    let fraction = ((y - list_top - thumb_h / 2.0) / span).clamp(0.0, 1.0);
-                    let wanted = fraction * self.scroll.max();
-                    self.scroll.coast = 0.0;
-                    self.scroll.offset = wanted;
-                    self.scroll.target = wanted;
-                } else {
-                    self.hover_list = y > HEADER_Y * self.scale;
-                    let row = ((y - list_top + self.scroll.offset) / list_row_h) as usize;
-                    self.hover_row = if self.tab == Tab::Processes
-                        && y >= list_top
-                        && y < self.height - FOOTER_H * self.scale
-                    {
-                        self.rows().get(row).map(|r| r.process.id)
+                    self.tip_target = self.tooltip_at(x, y);
+                    self.tip_delay = 10;
+                    self.tip_text = None;
+                    self.settings_hover = if self.show_settings {
+                        self.settings_rects()
+                            .iter()
+                            .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
                     } else {
                         None
                     };
-                    if y <= titlebar::HEIGHT * self.scale {
-                        let names = tab_names();
-                        let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
-                        self.hover_title = Some(titlebar::hit_test(&lay, x, y));
+                    self.hover_close = self
+                        .overlay_close_rect()
+                        .is_some_and(|r| r.contains(crate::gfx::geom::Point { x, y }));
+                    self.hover_confirm = self
+                        .confirm_rects()
+                        .iter()
+                        .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }));
+                    self.footer_hover = if y >= self.height - FOOTER_H * self.scale {
+                        self.footer_rects()
+                            .iter()
+                            .position(|(r, _)| r.contains(crate::gfx::geom::Point { x, y }))
                     } else {
-                        self.hover_title = None;
+                        None
+                    };
+                    let (list_top, list_row_h, _) = self.list_geometry();
+                    if self.scroll_drag {
+                        let track_h = (self.height - FOOTER_H * self.scale - list_top).max(0.0);
+                        let (_, thumb_h) = self.scrollbar_thumb(list_top);
+                        let span = (track_h - thumb_h).max(1.0);
+                        let fraction = ((y - list_top - thumb_h / 2.0) / span).clamp(0.0, 1.0);
+                        let wanted = fraction * self.scroll.max();
+                        self.scroll.coast = 0.0;
+                        self.scroll.offset = wanted;
+                        self.scroll.target = wanted;
+                    } else {
+                        self.hover_list = y > HEADER_Y * self.scale;
+                        let row = ((y - list_top + self.scroll.offset) / list_row_h) as usize;
+                        self.hover_row = if self.tab == Tab::Processes
+                            && y >= list_top
+                            && y < self.height - FOOTER_H * self.scale
+                        {
+                            self.rows().get(row).map(|r| r.process.id)
+                        } else {
+                            None
+                        };
+                        if y <= titlebar::HEIGHT * self.scale {
+                            let names = tab_names();
+                            let lay = titlebar::layout(&self.fonts, &names, self.width, self.scale);
+                            self.hover_title = Some(titlebar::hit_test(&lay, x, y));
+                        } else {
+                            self.hover_title = None;
+                        }
                     }
                 }
             }
             Event::Scroll { dy, precise, .. } => {
-                if self.tab != Tab::Performance {
+                // A menu is modal: the wheel must not scroll the list behind it.
+                if self.menu.is_none() && self.tab != Tab::Performance {
                     self.sync_scroll_metrics();
                     if precise {
                         self.scroll.scroll_by(dy);
@@ -4055,7 +4139,7 @@ impl Handler for App {
             #[cfg(any(target_os = "windows", test))]
             Event::Pan { dx, dy, x, y } => {
                 let _ = (dx, x, y);
-                if self.tab != Tab::Performance {
+                if self.menu.is_none() && self.tab != Tab::Performance {
                     self.sync_scroll_metrics();
                     self.scroll.scroll_by(-dy);
                 }
@@ -5417,6 +5501,56 @@ mod tests {
     }
 
     #[test]
+    fn alert_editor_layout_leaves_clear_vertical_gaps() {
+        let mut app = app();
+        app.width = 1280.0;
+        app.height = 720.0;
+        app.scale = 1.0;
+        app.open_alert_editor(app.snapshot.processes[0].id);
+        let l = app.alert_layout().expect("editor layout");
+        assert!(
+            l.caption_target > l.name.bottom() + 8.0,
+            "TARGET caption crunched"
+        );
+        assert!(
+            l.scopes[0].y > l.caption_target + 12.0,
+            "scope row crunched"
+        );
+        assert!(
+            l.caption_metrics > l.scopes[0].bottom() + 8.0,
+            "WHAT TO WATCH crunched"
+        );
+        assert!(
+            l.metrics[0].y > l.caption_metrics + 12.0,
+            "metric rows crunched"
+        );
+        assert!(
+            l.caption_condition > l.metrics.last().unwrap().bottom() + 8.0,
+            "CONDITION caption crunched"
+        );
+        assert!(
+            l.ops[0].y > l.caption_condition + 12.0,
+            "condition row crunched"
+        );
+        assert!(
+            l.caption_timing > l.ops[0].bottom() + 8.0,
+            "TIMING caption crunched"
+        );
+        assert!(
+            l.durations[0].y > l.caption_timing + 12.0,
+            "timing row crunched"
+        );
+        assert!(
+            l.preview_y > l.durations[0].bottom() + 8.0,
+            "preview crunched"
+        );
+        assert!(l.error_y > l.preview_y + 8.0, "error line crunched");
+        assert!(l.hint_y > l.error_y + 8.0, "hint crunched");
+        assert!(l.buttons[0].0.y > l.hint_y + 12.0, "buttons crunched");
+        assert!(l.show_hint);
+    }
+
+    #[test]
     fn alert_editor_covers_more_than_cpu_and_all_fields_round_trip() {
         let mut edit = editor("io", 4);
         edit.op = crate::alert::Op::Less;
@@ -5580,6 +5714,95 @@ mod tests {
         assert_eq!(host.elevate_calls, 0);
         assert!(!host.quit_requested);
         assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn clicking_a_menu_item_runs_it() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let id = app.snapshot.processes[0].id;
+        app.menu = Some(MenuState {
+            id,
+            x: 300.0,
+            y: 200.0,
+        });
+        let rect = app.menu_rects()[0].0;
+        app.on_event(
+            Event::MouseDown {
+                x: rect.x + rect.w / 2.0,
+                y: rect.y + rect.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(
+            app.pending.is_some(),
+            "menu item 0 should open the confirm dialog"
+        );
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn menu_items_over_the_footer_are_still_clickable() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let id = app.snapshot.processes[0].id;
+        app.menu = Some(MenuState {
+            id,
+            x: 300.0,
+            y: app.height - 120.0,
+        });
+        // The last item lands in the footer band; the menu is modal so it must
+        // still receive the click instead of the footer behind it.
+        let rect = app.menu_rects()[MENU_ITEMS.len() - 1].0;
+        app.on_event(
+            Event::MouseDown {
+                x: rect.x + rect.w / 2.0,
+                y: rect.y + rect.h / 2.0,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.alert_edit.is_some());
+    }
+
+    #[test]
+    fn a_menu_absorbs_clicks_and_hover_behind_it() {
+        let mut app = app();
+        let mut host = NullHost::default();
+        let id = app.snapshot.processes[0].id;
+        app.menu = Some(MenuState {
+            id,
+            x: 300.0,
+            y: 200.0,
+        });
+        let outside_x = 20.0;
+        let outside_y = 200.0;
+        app.on_event(
+            Event::MouseMove {
+                x: outside_x,
+                y: outside_y,
+            },
+            &mut host,
+        );
+        assert!(
+            app.hover_row.is_none(),
+            "rows behind the menu must not hover"
+        );
+        assert!(app.hover_menu.is_none());
+        app.on_event(
+            Event::MouseDown {
+                x: outside_x,
+                y: outside_y,
+                button: crate::ui::event::MouseButton::Left,
+            },
+            &mut host,
+        );
+        assert!(app.menu.is_none(), "outside click dismisses the menu");
+        assert!(
+            app.selection.is_none(),
+            "outside click must not select a row behind it"
+        );
     }
 
     #[test]

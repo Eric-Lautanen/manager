@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — modal menus and editor spacing
+
+- Process context menus are now modal: while one is open, mouse hover, clicks, wheel and touch
+  pan only affect the menu (or dismiss it). The last menu item used to be unclickable when the
+  menu opened near the bottom of the window because it fell into the footer "chrome" band.
+- Replaced the alert editor's duplicated hardcoded row offsets with one shared `AlertEditLayout`
+  used by both painting and hit-testing. Section captions (TARGET, WHAT TO WATCH, CONDITION,
+  TIMING), the preview, hint and buttons now have consistent, generous vertical gaps in all
+  themes and at short window heights.
+- Added regression tests for menu clicks over the footer, outside-click dismissal, inert hover
+  behind an open menu, and every vertical gap in the editor layout.
+
 ## Unreleased — notification UI, cancellation and CLI correctness
 
 - Replaced the PowerShell toast with a **custom-rendered Win32 notification window**: a topmost,
