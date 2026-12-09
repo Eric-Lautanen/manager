@@ -1,10 +1,16 @@
 # Changelog
 
+## Unreleased — shorter dynamic default
+
+- Default dynamic height capped at **800 px** instead of 900 (width follows at `height - 60`, so
+  the window stays taller than wide). On a 1920×1200 screen this opens at 740×800, centered.
+- `geometry_version` bumped to **3** so the previous 800×900 rect is ignored on upgrade.
+
 ## Unreleased — session geometry version
 
 - `session.txt` now carries a `geometry_version`. Geometry saved by the previous 1280×720
   default is ignored, so the screen-derived centered size actually takes effect on upgrade;
-  tab/sort are preserved. Verified live: 1920×1200 screen → 800×900 window at x=560, y=150.
+  tab/sort are preserved. Verified live: 1920×1200 screen → 800×900 window at x=560, y=150 (now superseded by the 740×800 default).
 - State/CPU headers shortened to `ST` / `CPU%` so they no longer crowd each other.
 
 ## Unreleased — Alerts tab, tray lifecycle, dynamic size, tighter columns
@@ -17,7 +23,7 @@
 - Window close now **hides to the system tray** on Windows; only tray **"Quit Manager"** (or OS
   shutdown) exits. Tray "Open Manager" and a second launch restore a hidden window. macOS/Linux
   still quit on close because they have no tray yet.
-- Default window size is now **screen-derived**: as tall as fits (max 900), always taller than
+- Default window size is now **screen-derived**: as tall as fits (max 800), always taller than
   wide (max 800), centered, with a taskbar margin. Short displays get a smaller centered size.
 - Processes table: narrower adaptive columns, a **greyscale state glyph** instead of words, and
   single-unit durations (`2d`, `3h`, `15m`, `39s`). Column widths scale down on narrow windows

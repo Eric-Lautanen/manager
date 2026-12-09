@@ -586,7 +586,7 @@ const PALETTE: &[(&str, PaletteAction)] = &[
 
 /// Bump when default window sizing changes: saved geometry from an older
 /// version is ignored so the new screen-derived default actually takes effect.
-const GEOMETRY_VERSION: u32 = 2;
+const GEOMETRY_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Default)]
 struct Session {
@@ -6273,10 +6273,10 @@ mod tests {
         assert_eq!(s.tab, 2);
         assert_eq!(s.sort, 1);
         let current =
-            "geometry_version=2\ntab=6\nx=100\ny=80\nwidth=800\nheight=900\nmaximized=false\n";
+            "geometry_version=3\ntab=6\nx=100\ny=80\nwidth=740\nheight=800\nmaximized=false\n";
         let s = parse_session(current);
         let g = s.geometry.expect("current geometry is kept");
-        assert_eq!((g.width, g.height), (800, 900));
+        assert_eq!((g.width, g.height), (740, 800));
         assert_eq!(s.tab, 6);
     }
 

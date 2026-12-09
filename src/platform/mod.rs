@@ -13,7 +13,7 @@ use crate::{
 /// Upper bound for the default window: taller than wide, but not larger than
 /// this. The real default is derived from the screen at launch (see
 /// [`default_size`]) so short displays still get a usable, centered window.
-pub const DEFAULT_SIZE: (usize, usize) = (800, 900);
+pub const DEFAULT_SIZE: (usize, usize) = (800, 800);
 
 /// A screen-aware default: as tall as fits, always taller than wide, with a
 /// margin so the taskbar/menu bar never covers the window. `screen` is in the
@@ -720,6 +720,7 @@ mod tests {
         let (w, h) = default_size(1920, 1080);
         assert!(h > w, "default should be taller than wide: {w}x{h}");
         assert!(w <= DEFAULT_SIZE.0 as i32 && h <= DEFAULT_SIZE.1 as i32);
+        assert_eq!(h, 800, "cap should be 100 px shorter than before");
         let (w2, h2) = default_size(1024, 768);
         assert!(h2 <= 768 - 40, "must leave room for the taskbar");
         assert!(

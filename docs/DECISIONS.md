@@ -608,7 +608,7 @@ process" action yet. These are documented, not claimed as working.
 ## 2026-12-09 — session geometry version
 
 A saved 1280×720 rect silently overrode the new screen-derived default on upgrade. `session.txt`
-now writes `geometry_version=2`; older geometry is dropped while tab/sort survive. This keeps
+now writes `geometry_version=3`; older geometry is dropped while tab/sort survive. This keeps
 user resizes within a version but lets the default change roll out cleanly.
 
 ## 2026-12-09 — Alerts tab, tray lifecycle, layout density
@@ -626,7 +626,7 @@ macOS/Linux quit on close because they have no tray backend — documented, not 
 `handoff_to_running` now also reveals a hidden window on a second launch.
 
 **Dynamic default size.** The earlier fixed 800×900 request is now derived from the screen at
-launch: height capped at 900 and by the screen minus a 40 px margin, width capped at 800 and
+launch: height capped at 800 and by the screen minus a 40 px margin, width capped at 800 and
 kept below the height so the window is always taller than wide. Centering stays in the backends.
 This avoids an off-screen window on 768-high displays.
 
