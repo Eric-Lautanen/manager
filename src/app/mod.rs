@@ -1304,10 +1304,33 @@ impl App {
             self.update_leader();
         }
         if adopted && !self.alert_rules.is_empty() {
+            let cancelled =
+                crate::alert::expire(&self.snapshot, &self.alert_rules, &mut self.alert_state);
+            if !cancelled.is_empty() {
+                changed = true;
+                for name in &cancelled {
+                    self.toasts.push(AlertToast {
+                        message: crate::model::sanitize(
+                            &format!("alert '{name}' cancelled: process exited"),
+                            180,
+                        ),
+                        ticks: 180,
+                        pid: None,
+                        start: None,
+                    });
+                }
+                self.toasts.truncate(4);
+                let _ = crate::alert::remove_in(None, &cancelled);
+                self.alert_rules
+                    .retain(|rule| !cancelled.contains(&rule.name));
+                self.alert_state.forget(&cancelled);
+            }
             self.alerts_fired =
                 crate::alert::evaluate(&self.snapshot, &self.alert_rules, &mut self.alert_state);
             if !self.alerts_fired.is_empty() {
                 changed = true;
+                let hidden = !host.is_visible();
+                let mut native_sent = false;
                 for item in &self.alerts_fired {
                     if self.settings.notifications {
                         self.toasts.push(AlertToast {
@@ -1320,10 +1343,11 @@ impl App {
                             self.toasts.remove(0);
                         }
                     }
-                    if self.settings.native_notifications {
-                        // Shelling out to a toast helper can block; keep it off the paint thread.
-                        let message = item.message.clone();
-                        std::thread::spawn(move || crate::alert::notify(&message));
+                    // One custom popup per burst, also when the main window is
+                    // hidden (tray-only) so alerts are never invisible.
+                    if (self.settings.native_notifications || hidden) && !native_sent {
+                        let _ = crate::platform::notify(&item.message);
+                        native_sent = true;
                     }
                 }
             }
@@ -1537,8 +1561,14 @@ impl App {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>();
+        // Include the PID so two processes with the same name do not silently
+        // overwrite each other's rule.
         self.alert_edit = Some(AlertEditor {
-            name: format!("{}-cpu", if base.is_empty() { "process" } else { &base }),
+            name: format!(
+                "{}-{}-cpu",
+                if base.is_empty() { "process" } else { &base },
+                pid
+            ),
             scope: AlertScope::ThisProcess,
             pid,
             start,
@@ -1549,7 +1579,11 @@ impl App {
             sustain: 0,
             cooldown: 3, // 1 m
             focus: AlertField::Metric,
-            error: None,
+            error: if p.is_none() {
+                Some("process exited; select a live process".to_owned())
+            } else {
+                None
+            },
         });
     }
 
@@ -1635,9 +1669,8 @@ impl App {
                     1 => AlertScope::AllNamed,
                     _ => AlertScope::System,
                 };
-                if editor.metric >= editor.metrics().len() {
-                    editor.set_metric(0);
-                }
+                let index = editor.metric.min(editor.metrics().len() - 1);
+                editor.set_metric(index);
             }
             AlertField::Metric => editor.set_metric(index),
             AlertField::Op => {
@@ -1676,6 +1709,16 @@ impl App {
             self.alert_edit = Some(editor);
             return;
         }
+        if editor.scope == AlertScope::ThisProcess
+            && self
+                .snapshot
+                .find(&crate::model::ProcessId::new(editor.pid, editor.start))
+                .is_none()
+        {
+            editor.error = Some("process exited; rule not saved".to_owned());
+            self.alert_edit = Some(editor);
+            return;
+        }
         let line = editor.rule();
         let parsed = match crate::alert::parse(&line) {
             Ok(rules) if rules.len() == 1 => rules,
@@ -1690,16 +1733,14 @@ impl App {
                 return;
             }
         };
-        let mut rules = crate::alert::load_in(None).unwrap_or_default();
-        rules.retain(|rule| rule.name != parsed[0].name);
-        rules.push(parsed[0].clone());
-        if let Err(error) = crate::alert::save_in(None, &rules) {
+        if let Err(error) = crate::alert::upsert_in(None, &parsed[0]) {
             editor.error = Some(error);
             self.alert_edit = Some(editor);
             return;
         }
+        let rules = crate::alert::load_in(None).unwrap_or_default();
+        self.alert_state.forget(&[parsed[0].name.clone()]);
         self.alert_rules = rules;
-        self.alert_state = crate::alert::AlertState::default();
         self.set_notice(&format!("alert '{}' saved", parsed[0].name));
     }
 
@@ -1887,9 +1928,8 @@ impl App {
                                     _ => AlertScope::System,
                                 };
                                 editor.scope = scope;
-                                if editor.metric >= editor.metrics().len() {
-                                    editor.set_metric(0);
-                                }
+                                let index = editor.metric.min(editor.metrics().len() - 1);
+                                editor.set_metric(index);
                             }
                             AlertField::Metric => {
                                 let n = editor.metrics().len();
@@ -1918,7 +1958,7 @@ impl App {
                         editor.error = None;
                     }
                 }
-                Key::Char(c) if c.is_ascii_digit() => {
+                Key::Char(c) if c.is_ascii_digit() && c != '0' => {
                     if let Some(editor) = self.alert_edit.as_mut() {
                         if editor.focus == AlertField::Metric {
                             let index = c.to_digit(10).unwrap_or(1) as usize - 1;
@@ -3719,7 +3759,11 @@ impl Handler for App {
                         }
                         match editor.focus {
                             AlertField::Name => {
-                                if editor.name.chars().count() < 48 {
+                                if editor.name.chars().count() < 48
+                                    && c != ':'
+                                    && c != '|'
+                                    && !c.is_control()
+                                {
                                     editor.name.push(c);
                                 }
                             }
@@ -3764,11 +3808,12 @@ impl Handler for App {
                     .into_iter()
                     .find(|(r, _)| r.contains(point))
                     .map(|(_, index)| index);
-                let toast_clicked = self
-                    .toast_rects()
-                    .into_iter()
-                    .position(|r| r.contains(point));
-                if let Some(index) = toast_clicked {
+                let toast_clicked = overlay.is_none().then(|| {
+                    self.toast_rects()
+                        .into_iter()
+                        .position(|r| r.contains(point))
+                });
+                if let Some(Some(index)) = toast_clicked {
                     let toast = self.toasts.remove(index);
                     // Clicking a toast reveals the process that caused it, using
                     // pid + start time so a reused PID cannot select the wrong one.

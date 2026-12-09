@@ -169,6 +169,31 @@ impl AuditLog {
             Err(e) => Err(e),
         }
     }
+
+    /// Current log plus the single rotated backup, oldest first. An absent
+    /// backup is fine; a missing current log is fine too.
+    pub fn read_all(&self) -> std::io::Result<String> {
+        let mut text = String::new();
+        let rotated = self.path.with_extension("1.log");
+        if let Ok(mut f) = fs::File::open(&rotated) {
+            let mut old = String::new();
+            f.read_to_string(&mut old)?;
+            if !old.is_empty() {
+                text.push_str(&old);
+                if !old.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+        }
+        match fs::File::open(&self.path) {
+            Ok(mut f) => {
+                f.read_to_string(&mut text)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(text)
+    }
 }
 
 #[cfg(test)]

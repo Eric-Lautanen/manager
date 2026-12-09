@@ -19,7 +19,7 @@
 
 use crate::io;
 use crate::model::{ProcessRecord, Snapshot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,14 +182,22 @@ pub struct Fired {
     pub message: String,
 }
 
+/// Names must be unique in `alerts.cfg`, so the name alone identifies a rule's
+/// state. Keying by name|subject used to merge two same-named rules.
 #[derive(Default)]
 pub struct AlertState {
     since: HashMap<String, i64>,
     last_fired: HashMap<String, i64>,
+    /// Pinned identities we have observed at least once.
+    seen: HashSet<String>,
+    /// Start tick observed for an unpinned pid rule (PID reuse guard).
+    seen_starts: HashMap<String, i64>,
+    /// Pinned identities that exited; these never fire again.
+    cancelled: HashSet<String>,
 }
 
 fn rule_key(rule: &Rule) -> String {
-    format!("{}|{}", rule.name, rule.subject)
+    rule.name.clone()
 }
 
 fn parse_size(text: &str) -> Option<f64> {
@@ -234,7 +242,13 @@ fn parse_target(text: &str) -> Option<Target> {
         .strip_prefix("proc:")
         .or_else(|| text.strip_prefix("pid:"))?;
     if let Some((pid, start)) = body.split_once('@') {
-        return Some(Target::Pid(pid.parse().ok()?, Some(start.parse().ok()?)));
+        let start: i64 = start.parse().ok()?;
+        // `start = 0` means the OS could not report a start time; pinning to it
+        // would silently degrade to "any process at this PID" on PID reuse.
+        if start <= 0 {
+            return None;
+        }
+        return Some(Target::Pid(pid.parse().ok()?, Some(start)));
     }
     if let Ok(pid) = body.parse::<u32>() {
         return Some(Target::Pid(pid, None));
@@ -308,8 +322,13 @@ fn parse_subject(text: &str) -> Option<Subject> {
 }
 
 /// Parse `alerts.cfg`: `name: subject > value [for 30s] [every 2m]`.
+/// One year is enough for any sane sustain/cooldown; rejecting larger values
+/// keeps `u64 -> i64` casts in `evaluate` from overflowing into negatives.
+const MAX_DURATION_SECS: u64 = 24 * 3600;
+
 pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
     let mut rules = Vec::new();
+    let mut names = HashSet::new();
     for (line_no, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -319,9 +338,16 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
         let (name, rest) = line
             .split_once(':')
             .ok_or_else(|| error("expected name: rule"))?;
-        let name = crate::model::sanitize(name.trim(), 64);
+        let raw_name = name.trim();
+        if raw_name.contains(':') || raw_name.contains('|') {
+            return Err(error("rule name must not contain ':' or '|'"));
+        }
+        let name = crate::model::sanitize(raw_name, 64);
         if name.is_empty() {
             return Err(error("empty rule name"));
+        }
+        if !names.insert(name.clone()) {
+            return Err(error("duplicate rule name"));
         }
         let (condition, cooldown) = split_clause(rest, " every ");
         let (condition, sustain) = split_clause(condition, " for ");
@@ -331,12 +357,20 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
             }
             None => 60,
         };
+        let cooldown_secs = if cooldown_secs == 0 || cooldown_secs > MAX_DURATION_SECS {
+            return Err(error("cooldown must be between 1s and 24h"));
+        } else {
+            cooldown_secs
+        };
         let sustain_secs = match sustain {
             Some(text) => {
                 parse_duration(text).ok_or_else(|| error("bad duration (use 30s, 2m or 1h)"))?
             }
             None => 0,
         };
+        if sustain_secs > MAX_DURATION_SECS {
+            return Err(error("sustain must be at most 24h"));
+        }
         let (op, value) = if let Some((left, right)) = condition.split_once(" > ") {
             (Op::Greater, (left.trim(), right.trim()))
         } else if let Some((left, right)) = condition.split_once(" < ") {
@@ -345,7 +379,15 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
             return Err(error("expected > or <"));
         };
         let parsed = parse_subject(value.0).ok_or_else(|| error("unknown subject"))?;
+        if matches!(parsed.target, Target::Pid(_, Some(start)) if start <= 0) {
+            return Err(error(
+                "start tick must be positive (start time unavailable)",
+            ));
+        }
         let threshold = parse_size(value.1).ok_or_else(|| error("bad threshold"))?;
+        if threshold < 0.0 {
+            return Err(error("threshold must not be negative"));
+        }
         rules.push(Rule {
             name,
             subject: parsed.text.clone(),
@@ -363,11 +405,8 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
 fn compact_value(metric: Metric, value: f64) -> String {
     match metric.unit() {
         Unit::Bytes | Unit::Rate => {
-            let suffix = if metric.unit() == Unit::Rate {
-                "/s"
-            } else {
-                ""
-            };
+            // `parse_size` reads k/m/g suffixes only; a `/s` suffix here would
+            // make the rewritten rule unloadable. Rates use the same suffixes.
             let (scale, unit) = if value >= 1_073_741_824.0 {
                 (1_073_741_824.0, "g")
             } else if value >= 1_048_576.0 {
@@ -378,7 +417,7 @@ fn compact_value(metric: Metric, value: f64) -> String {
                 (1.0, "")
             };
             if unit.is_empty() || (value / scale).fract() == 0.0 {
-                format!("{}{}{}", (value / scale) as u64, unit, suffix)
+                format!("{}{}", (value / scale) as u64, unit)
             } else {
                 format!("{value:.0}")
             }
@@ -534,13 +573,91 @@ impl AlertState {
     }
 }
 
+impl AlertState {
+    /// Drop state for rules that no longer exist, and forget timing for one
+    /// rule that was just edited so other rules keep their cooldowns.
+    pub fn forget(&mut self, names: &[String]) {
+        for name in names {
+            self.since.remove(name);
+            self.last_fired.remove(name);
+            self.seen.remove(name);
+            self.seen_starts.remove(name);
+            self.cancelled.remove(name);
+        }
+    }
+}
+
+/// A pinned rule whose process was seen and then disappeared is cancelled: a
+/// (pid, start) pair cannot legitimately return. Never-seen rules stay dormant
+/// (the process may simply not have started yet). Returns names to retire.
+pub fn expire(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> Vec<String> {
+    let mut retired = Vec::new();
+    for rule in rules {
+        let key = rule_key(rule);
+        if state.cancelled.contains(&key) {
+            continue;
+        }
+        match rule.parsed.target {
+            Target::Pid(pid, Some(start)) => {
+                let present = snapshot
+                    .processes
+                    .iter()
+                    .any(|p| p.id.pid == pid && p.id.start == start);
+                if present {
+                    state.seen.insert(key);
+                } else if state.seen.remove(&key) {
+                    state.cancelled.insert(key.clone());
+                    state.since.remove(&key);
+                    state.last_fired.remove(&key);
+                    retired.push(rule.name.clone());
+                }
+            }
+            Target::Pid(pid, None) => {
+                // An unpinned rule must not silently retarget when the OS
+                // reuses the PID for a different process.
+                if let Some(process) = snapshot.processes.iter().find(|p| p.id.pid == pid) {
+                    match state.seen_starts.get(&key) {
+                        Some(seen) if *seen != process.id.start => {
+                            state.cancelled.insert(key.clone());
+                            state.since.remove(&key);
+                            state.last_fired.remove(&key);
+                            retired.push(rule.name.clone());
+                        }
+                        None => {
+                            state.seen_starts.insert(key.clone(), process.id.start);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Target::Name(_) | Target::System => {}
+        }
+    }
+    retired
+}
+
+/// True when this rule targets a PID without a start-time pin. Such rules can
+/// retarget after PID reuse; the CLI refuses to create them.
+pub fn is_unpinned(rule: &Rule) -> bool {
+    matches!(rule.parsed.target, Target::Pid(_, None))
+}
+
 /// Evaluate rules. A rule must hold for `sustain_secs` before firing and then rests for
 /// `cooldown_secs`. Missing data never fires. Only call this when a new snapshot is adopted.
 pub fn evaluate(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> Vec<Fired> {
     let now = snapshot.taken_at_wall;
+    let active: HashSet<String> = rules.iter().map(rule_key).collect();
+    state.since.retain(|key, _| active.contains(key));
+    state.last_fired.retain(|key, _| active.contains(key));
+    state.seen.retain(|key| active.contains(key));
+    state.seen_starts.retain(|key, _| active.contains(key));
+    state.cancelled.retain(|key| active.contains(key));
     let mut fired = Vec::new();
     for rule in rules {
         let key = rule_key(rule);
+        if state.cancelled.contains(&key) {
+            continue;
+        }
         let Some((value, pid, start)) =
             process_value(snapshot, &rule.parsed.target, rule.parsed.metric)
         else {
@@ -551,15 +668,24 @@ pub fn evaluate(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> 
             state.since.remove(&key);
             continue;
         }
-        let since = *state.since.entry(key.clone()).or_insert(now);
+        let mut since = *state.since.entry(key.clone()).or_insert(now);
+        // A backwards wall-clock step must not freeze alerts until time catches up.
+        if now < since {
+            since = now;
+            state.since.insert(key.clone(), now);
+        }
         if now.saturating_sub(since) < rule.sustain_secs as i64 {
             continue;
         }
-        if state
-            .last_fired
-            .get(&key)
-            .is_some_and(|last| now.saturating_sub(*last) < rule.cooldown_secs as i64)
-        {
+        let cooldown_ok = match state.last_fired.get(&key) {
+            Some(last) if now < *last => {
+                state.last_fired.remove(&key);
+                true
+            }
+            Some(last) => now.saturating_sub(*last) >= rule.cooldown_secs as i64,
+            None => true,
+        };
+        if !cooldown_ok {
             continue;
         }
         state.last_fired.insert(key, now);
@@ -582,92 +708,11 @@ pub fn evaluate(snapshot: &Snapshot, rules: &[Rule], state: &mut AlertState) -> 
     fired
 }
 
-/// Best-effort native notification. Text is always passed as a separate argument or on stdin,
-/// never spliced into a script, and is sanitized before display. Unsupported platforms print
-/// to stderr instead. Toast delivery from an unpackaged app is platform-dependent and remains
-/// unverified on macOS and Linux (docs/DECISIONS.md).
-pub fn notify(message: &str) {
-    let safe = crate::model::sanitize(message, 512);
-    #[cfg(target_os = "windows")]
-    {
-        if windows_toast(&safe) {
-            return;
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if std::process::Command::new("notify-send")
-            .arg("manager")
-            .arg(&safe)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
-        {
-            return;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script =
-            "on run argv\n  display notification (item 1 of argv) with title \"manager\"\nend run";
-        if std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .arg(&safe)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
-        {
-            return;
-        }
-    }
-    eprintln!("manager alert: {safe}");
-}
-
-#[cfg(target_os = "windows")]
-fn windows_toast(message: &str) -> bool {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    // The script is a constant. The message arrives on stdin and is XML-escaped
-    // inside PowerShell, so a process name can never inject script or XML.
-    const SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$text = [Console]::In.ReadToEnd()
-$type = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
-$template = $type::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText01)
-$node = $template.GetElementsByTagName('text').Item(0)
-$node.AppendChild($template.CreateTextNode($text)) | Out-Null
-$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-$notifier = $type::CreateToastNotifier($app)
-$notification = New-Object Windows.UI.Notifications.ToastNotification($template)
-$notifier.Show($notification)
-"#;
-    let mut child = match Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            SCRIPT,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-    if let Some(stdin) = child.stdin.as_mut() {
-        if stdin.write_all(message.as_bytes()).is_err() {
-            return false;
-        }
-    }
-    child.wait().is_ok_and(|status| status.success())
+/// Best-effort native notification. Windows draws our own custom-rendered popup;
+/// the text is sanitized and bounded before it leaves this function. Returns a
+/// short delivery label so callers can report the truth to agents.
+pub fn notify(message: &str) -> &'static str {
+    crate::platform::notify(message)
 }
 
 /// Load `alerts.cfg` from a config folder. An absent file means no rules; an
@@ -681,20 +726,69 @@ pub fn load_in(dir: Option<std::path::PathBuf>) -> Result<Vec<Rule>, String> {
     }
 }
 
-/// Replace `alerts.cfg` with the given rules, preserving comments only if the
-/// caller includes them (the CLI round-trips through `format_rule`).
-pub fn save_in(dir: Option<std::path::PathBuf>, rules: &[Rule]) -> Result<(), String> {
-    let path = io::config_dir(dir).join("alerts.cfg");
+fn alerts_path(dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    io::config_dir(dir).join("alerts.cfg")
+}
+
+fn rule_name_of(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    trimmed.split_once(':').map(|(name, _)| name.trim())
+}
+
+fn write_rules(path: &std::path::Path, lines: Vec<String>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let mut text =
-        String::from("# manager threshold rules\n# name: subject > value [for 30s] [every 2m]\n");
-    for rule in rules {
-        text.push_str(&format_rule(rule));
+    let mut text = lines.join("\n");
+    if !text.ends_with('\n') {
         text.push('\n');
     }
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Add or replace one rule while preserving every comment and hand-written line.
+pub fn upsert_in(dir: Option<std::path::PathBuf>, rule: &Rule) -> Result<(), String> {
+    let path = alerts_path(dir);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| rule_name_of(line) != Some(rule.name.as_str()))
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        lines.push("# manager threshold rules".to_owned());
+        lines.push("# name: subject > value [for 30s] [every 2m]".to_owned());
+    }
+    lines.push(format_rule(rule));
+    write_rules(&path, lines)
+}
+
+/// Remove rules by name without touching comments or other lines.
+pub fn remove_in(dir: Option<std::path::PathBuf>, names: &[String]) -> Result<(), String> {
+    let path = alerts_path(dir);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<String> = existing
+        .lines()
+        .filter(|line| {
+            rule_name_of(line).is_none_or(|name| !names.iter().any(|wanted| wanted == name))
+        })
+        .map(str::to_owned)
+        .collect();
+    write_rules(&path, lines)
+}
+
+/// Full rewrite, kept for tests and for callers that intentionally canonicalise.
+pub fn save_in(dir: Option<std::path::PathBuf>, rules: &[Rule]) -> Result<(), String> {
+    let path = alerts_path(dir);
+    let mut lines = vec![
+        "# manager threshold rules".to_owned(),
+        "# name: subject > value [for 30s] [every 2m]".to_owned(),
+    ];
+    lines.extend(rules.iter().map(format_rule));
+    write_rules(&path, lines)
 }
 
 /// True when this subject can produce a value today. Used by the CLI to explain
@@ -830,6 +924,115 @@ mod tests {
         let text: String = rules.iter().map(format_rule).collect::<Vec<_>>().join("\n");
         let reparsed = parse(&text).unwrap();
         assert_eq!(reparsed, rules);
+    }
+
+    #[test]
+    fn format_rule_round_trips_every_supported_metric() {
+        // A rewritten alerts.cfg must still load. Rate metrics used to gain a
+        // "/s" suffix that parse_size could not read back.
+        let subjects = [
+            ("cpu.total", "90"),
+            ("mem.used", "12g"),
+            ("mem.available", "1g"),
+            ("swap.used", "1g"),
+            ("disk.read", "10m"),
+            ("disk.write", "10m"),
+            ("net.rx", "10m"),
+            ("net.tx", "10m"),
+            ("pid:100@2000 cpu", "80"),
+            ("pid:100@2000 mem", "500m"),
+            ("pid:100@2000 disk.read", "10m"),
+            ("proc:browser threads", "1000"),
+            ("proc:browser age", "3600"),
+        ];
+        for (subject, value) in subjects {
+            let line = format!("probe: {subject} > {value}");
+            let rules = parse(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let rewritten = format_rule(&rules[0]);
+            let reparsed = parse(&rewritten).unwrap_or_else(|e| panic!("{rewritten}: {e}"));
+            assert_eq!(reparsed[0].threshold, rules[0].threshold, "{rewritten}");
+            assert_eq!(reparsed[0].subject, rules[0].subject, "{rewritten}");
+        }
+    }
+
+    #[test]
+    fn invalid_rules_are_rejected_with_clear_errors() {
+        assert!(parse("x: cpu.total > -5\n").is_err());
+        assert!(parse("x: cpu.total > 1 for 999999999h\n").is_err());
+        assert!(parse("x: cpu.total > 1 every 0s\n").is_err());
+        assert!(parse("dup: cpu.total > 1\ndup: mem.used > 1\n").is_err());
+        assert!(parse("a:b: cpu.total > 1\n").is_err());
+        assert!(parse("x: pid:100@0 cpu > 1\n").is_err());
+        assert!(parse("x: pid:100@99999999999999999999 cpu > 1\n").is_err());
+    }
+
+    #[test]
+    fn pinned_rules_are_cancelled_when_the_process_exits() {
+        let mut snap = snapshot();
+        let p = snap.processes.iter_mut().find(|p| p.id.pid == 100).unwrap();
+        p.cpu_pct = ModelMetric::Value(95.0);
+        let rules = parse("pinned: pid:100@2000 cpu > 1\n").unwrap();
+        let mut state = AlertState::default();
+        state.prime(&rules, snap.taken_at_wall);
+        assert!(expire(&snap, &rules, &mut state).is_empty());
+        assert_eq!(evaluate(&snap, &rules, &mut state).len(), 1);
+        snap.processes.retain(|p| p.id.pid != 100);
+        assert_eq!(expire(&snap, &rules, &mut state), vec!["pinned"]);
+        // Even if the identical identity reappears (fake clocks can do this),
+        // a cancelled rule stays retired.
+        snap.processes.push({
+            let mut p = crate::model::ProcessRecord::new(100, 2000, "browser");
+            p.cpu_pct = ModelMetric::Value(95.0);
+            p
+        });
+        assert!(evaluate(&snap, &rules, &mut state).is_empty());
+    }
+
+    #[test]
+    fn unpinned_rules_cancel_on_pid_reuse() {
+        let mut snap = snapshot();
+        let p = snap.processes.iter_mut().find(|p| p.id.pid == 100).unwrap();
+        p.cpu_pct = ModelMetric::Value(95.0);
+        let rules = parse("loose: pid:100 cpu > 1\n").unwrap();
+        let mut state = AlertState::default();
+        state.prime(&rules, snap.taken_at_wall);
+        assert!(expire(&snap, &rules, &mut state).is_empty());
+        snap.processes
+            .iter_mut()
+            .find(|p| p.id.pid == 100)
+            .unwrap()
+            .id
+            .start = 9999;
+        assert_eq!(expire(&snap, &rules, &mut state), vec!["loose"]);
+        assert!(evaluate(&snap, &rules, &mut state).is_empty());
+    }
+
+    #[test]
+    fn a_backwards_clock_does_not_freeze_alerts() {
+        let mut snap = snapshot();
+        snap.system.cpu_total = ModelMetric::Value(95.0);
+        snap.taken_at_wall = 100;
+        let rules = parse("hot: cpu.total > 90\n").unwrap();
+        let mut state = AlertState::default();
+        assert_eq!(evaluate(&snap, &rules, &mut state).len(), 1);
+        snap.taken_at_wall = 50;
+        assert_eq!(evaluate(&snap, &rules, &mut state).len(), 1);
+    }
+
+    #[test]
+    fn name_rules_are_dormant_then_rearm() {
+        let mut snap = snapshot();
+        snap.processes.retain(|p| p.id.pid != 100);
+        let rules = parse("named: proc:not-installed mem > 1\n").unwrap();
+        let mut state = AlertState::default();
+        state.prime(&rules, snap.taken_at_wall);
+        assert!(evaluate(&snap, &rules, &mut state).is_empty());
+        snap.processes.push({
+            let mut p = crate::model::ProcessRecord::new(100, 2000, "not-installed");
+            p.mem = ModelMetric::Value(500 * 1024 * 1024);
+            p
+        });
+        assert_eq!(evaluate(&snap, &rules, &mut state).len(), 1);
     }
 
     #[test]

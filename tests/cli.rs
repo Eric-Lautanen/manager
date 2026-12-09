@@ -362,6 +362,215 @@ fn fake_alert_scenario_fires_a_structured_check() {
 }
 
 #[test]
+fn alerts_add_rejects_unpinned_pid_and_upserts_by_name() {
+    let sandbox = Sandbox::new("pin");
+    let config = sandbox.arg();
+    let bad = invoke(&[&config, "alerts", "add", "loose: pid:100 cpu > 1", "--json"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("pid:N@start"), "{err}");
+
+    let add = invoke(&[&config, "alerts", "add", "hot: cpu.total > 90", "--json"]);
+    assert!(add.status.success());
+    // Same name replaces instead of refusing; comments survive.
+    std::fs::write(
+        sandbox.dir.join("alerts.cfg"),
+        "# my rules\nhot: cpu.total > 10\n",
+    )
+    .unwrap();
+    let replace = invoke(&[&config, "alerts", "add", "hot: mem.used > 1g", "--json"]);
+    assert!(replace.status.success());
+    let text = std::fs::read_to_string(sandbox.dir.join("alerts.cfg")).unwrap();
+    assert!(text.contains("# my rules"), "comment lost: {text}");
+    assert!(text.contains("hot: mem.used > 1g"));
+    assert!(!text.contains("hot: cpu.total > 10"));
+}
+
+#[test]
+fn alerts_remove_preserves_comments_and_other_rules() {
+    let sandbox = Sandbox::new("remove");
+    let config = sandbox.arg();
+    std::fs::write(
+        sandbox.dir.join("alerts.cfg"),
+        "# keep me\nfirst: cpu.total > 90\nsecond: mem.used > 1g\n",
+    )
+    .unwrap();
+    let out = invoke(&[&config, "alerts", "remove", "first", "--json"]);
+    assert!(out.status.success());
+    let text = std::fs::read_to_string(sandbox.dir.join("alerts.cfg")).unwrap();
+    assert!(text.contains("# keep me"));
+    assert!(text.contains("second: mem.used > 1g"));
+    assert!(!text.contains("first:"));
+}
+
+#[test]
+fn audit_needs_no_process_source() {
+    let sandbox = Sandbox::new("audit-no-source");
+    let config = sandbox.arg();
+    let out = invoke(&["--source=bogus", &config, "--json", "audit"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+}
+
+#[test]
+fn list_csv_quotes_cells_once() {
+    let out = invoke(&["--source=fake:steady", "--csv", "list", "--top", "1"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("\"\""), "double-quoted cell: {text}");
+    assert!(text.contains("\"browser\""), "expected quoted name: {text}");
+}
+
+#[test]
+fn list_json_unavailable_is_an_object() {
+    let out = invoke(&["--source=fake:unavailable", "--json", "list", "--top", "1"]);
+    assert!(out.status.success());
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let row = &value.get("processes").and_then(|v| v.as_array()).unwrap()[0];
+    let mem = row.get("mem").unwrap();
+    assert!(
+        mem.get("u").is_some(),
+        "unavailable should be an object: {mem:?}"
+    );
+}
+
+#[test]
+fn snapshot_list_name_can_be_opened_by_show() {
+    let sandbox = Sandbox::new("snap-name");
+    let config = sandbox.arg();
+    let file = sandbox.dir.join("saved.manager.json");
+    let save = invoke(&[
+        "--source=fake:steady",
+        &config,
+        "snapshot",
+        "save",
+        file.to_str().unwrap(),
+    ]);
+    assert!(save.status.success());
+    let list = invoke(&[&config, "--json", "snapshot", "list"]);
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&list.stdout)).unwrap();
+    let names = value.get("snapshots").and_then(|v| v.as_array()).unwrap();
+    assert!(names
+        .iter()
+        .any(|v| v.as_str() == Some("saved.manager.json")));
+    let show = invoke(&[&config, "--json", "snapshot", "show", "saved.manager.json"]);
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn settings_json_values_can_be_fed_back_into_set() {
+    let sandbox = Sandbox::new("settings-roundtrip");
+    let config = sandbox.arg();
+    let out = invoke(&[&config, "--json", "settings"]);
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    for key in ["cpu_convention", "sort_mode", "theme"] {
+        let v = value.get(key).and_then(|v| v.as_str()).unwrap();
+        assert_eq!(v, v.to_ascii_lowercase(), "{key} should be lowercase");
+        let set = invoke(&[&config, "--json", "settings", &format!("{key}={v}")]);
+        assert!(
+            set.status.success(),
+            "{key}={v}: {}",
+            String::from_utf8_lossy(&set.stderr)
+        );
+    }
+}
+
+#[test]
+fn unknown_command_is_usage_without_sampling() {
+    let out = invoke(&["--source=bogus", "--json", "frobnicate"]);
+    assert_eq!(out.status.code(), Some(2));
+    let value = manager::io::json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(
+        value.get("error").unwrap().get("kind").unwrap().as_str(),
+        Some("usage")
+    );
+}
+
+#[test]
+fn settings_save_preserves_comments_and_rejects_unknown_keys() {
+    let sandbox = Sandbox::new("settings-comments");
+    let config = sandbox.arg();
+    std::fs::write(
+        sandbox.dir.join("manager.cfg"),
+        "# keep this comment\nrefresh_ms = 250\n",
+    )
+    .unwrap();
+    let set = invoke(&[&config, "--json", "settings", "theme=dark"]);
+    assert!(set.status.success());
+    let text = std::fs::read_to_string(sandbox.dir.join("manager.cfg")).unwrap();
+    assert!(text.contains("# keep this comment"), "comment lost: {text}");
+    assert!(text.contains("refresh_ms = 250"));
+    let bad = invoke(&[&config, "--json", "settings", "lauch_at_login=true"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn audit_tail_inline_form_and_rotated_log() {
+    let sandbox = Sandbox::new("audit-tail");
+    let config = sandbox.arg();
+    std::fs::write(
+        sandbox.dir.join("audit.1.log"),
+        "{\"id\":\"old\",\"action\":\"kill\",\"pid\":1,\"start\":1,\"result\":\"ok\",\"detail\":\"x\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sandbox.dir.join("audit.log"),
+        "{\"id\":\"new\",\"action\":\"kill\",\"pid\":2,\"start\":2,\"result\":\"ok\",\"detail\":\"x\"}\nnot json\n",
+    )
+    .unwrap();
+    let out = invoke(&[&config, "--json", "audit", "--tail=1"]);
+    assert!(out.status.success());
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let entries = value.get("entries").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].get("id").and_then(|v| v.as_str()), Some("new"));
+    assert_eq!(
+        value.get("invalid_lines").and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+    // The rotated record is visible when the tail is large enough.
+    let all = invoke(&[&config, "--json", "audit"]);
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&all.stdout)).unwrap();
+    let entries = value.get("entries").and_then(|v| v.as_array()).unwrap();
+    assert!(entries
+        .iter()
+        .any(|v| v.get("id").and_then(|v| v.as_str()) == Some("old")));
+}
+
+#[test]
+fn export_honours_top_and_filter() {
+    let out = invoke(&[
+        "--source=fake:steady",
+        "--filter=browser",
+        "--top=1",
+        "export",
+        "csv",
+    ]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "expected one row: {text}");
+    assert!(rows[0].contains("browser"));
+}
+
+#[test]
+fn notify_reports_custom_window_delivery() {
+    let out = invoke(&["--json", "notify", "agent check"]);
+    assert!(out.status.success());
+    let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(value.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert!(value.get("delivery").and_then(|v| v.as_str()).is_some());
+}
+
+#[test]
 fn json_parser_rejects_excessive_nesting() {
     let nested = format!("{}[{}]", "[".repeat(65), "]".repeat(65));
     assert!(manager::io::json::parse(&nested).is_err());

@@ -22,7 +22,13 @@
 use super::{Handler, Host, WHEEL_LINES_PER_NOTCH};
 use crate::{
     error::{Error, Result},
-    gfx::canvas::Canvas,
+    gfx::{
+        canvas::{Canvas, TextSpec},
+        font::{FontStyle, FontSystem},
+        geom::Rect as GfxRect,
+    },
+    layout::theme::Theme,
+    model::sanitize,
     ui::{
         event::{CursorShape, Event, Key, Modifiers, MouseButton, TrayAction, WindowGeometry},
         titlebar::TitleHit,
@@ -437,6 +443,12 @@ mod ffi {
     pub const CS_VREDRAW: u32 = 0x0001;
     /// Borderless custom-title-bar style: resize frame + min/max/system menu, no caption.
     pub const WS_POPUP: u32 = 0x8000_0000;
+    /// Notification popups: topmost, never in the taskbar, never steal focus.
+    pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    pub const SW_SHOWNA: i32 = 8;
+    pub const SPI_GETWORKAREA: u32 = 0x0030;
     pub const WS_SYSMENU: u32 = 0x0008_0000;
     pub const WS_THICKFRAME: u32 = 0x0004_0000;
     pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
@@ -1212,6 +1224,198 @@ unsafe fn tray_menu(st: &mut State, hwnd: Hwnd) {
     ffi::destroy_menu(menu);
 }
 
+// ---------------------------------------------------------------- notifications
+
+const TOAST_W: i32 = 360;
+const TOAST_H: i32 = 68;
+const TOAST_MS: u32 = 6_000;
+const TOAST_TIMER: usize = 1;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A standalone, custom-rendered notification window. It uses the same Canvas
+/// and bundled fonts as the main window — no shell, no console, no PowerShell.
+struct ToastState {
+    canvas: Canvas,
+    fonts: FontSystem,
+    message: String,
+    theme: Theme,
+}
+
+unsafe extern "system" fn toast_wndproc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Lresult {
+    let st = get_window_long_ptr_w(hwnd, GWLP_USERDATA) as *mut ToastState;
+    match msg {
+        WM_PAINT => {
+            if !st.is_null() {
+                paint_toast(hwnd, &mut *st);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1, // every pixel is ours
+        WM_LBUTTONUP | WM_TIMER => {
+            destroy_window(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            if !st.is_null() {
+                set_window_long_ptr_w(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(st));
+            }
+            post_quit_message(0);
+            0
+        }
+        _ => def_window_proc_w(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn paint_toast(hwnd: Hwnd, st: &mut ToastState) {
+    let mut ps: PaintStruct = mem::zeroed();
+    let hdc = begin_paint(hwnd, &mut ps);
+    let (w, h) = (st.canvas.width as f32, st.canvas.height as f32);
+    st.canvas
+        .fill_rounded_rect(GfxRect::new(0.0, 0.0, w, h), 8.0, st.theme.code_bg);
+    st.canvas
+        .fill_rect(GfxRect::new(0.0, 8.0, 3.0, h - 16.0), st.theme.accent);
+    st.canvas.draw_text(
+        &st.fonts,
+        "manager",
+        16.0,
+        22.0,
+        TextSpec {
+            size: 10.0,
+            style: FontStyle::Regular,
+            color: st.theme.muted,
+        },
+    );
+    let short: String = st.message.chars().take(58).collect();
+    st.canvas.draw_text(
+        &st.fonts,
+        &short,
+        16.0,
+        48.0,
+        TextSpec {
+            size: 13.0,
+            style: FontStyle::Bold,
+            color: st.theme.fg,
+        },
+    );
+    let mut bmi: BitmapInfo = mem::zeroed();
+    bmi.header.size = mem::size_of::<BitmapInfoHeader>() as u32;
+    bmi.header.width = w as i32;
+    bmi.header.height = -(h as i32);
+    bmi.header.planes = 1;
+    bmi.header.bit_count = 32;
+    bmi.header.compression = BI_RGB;
+    stretch_dibits(
+        hdc,
+        0,
+        0,
+        w as i32,
+        h as i32,
+        0,
+        0,
+        w as i32,
+        h as i32,
+        st.canvas.pixels.as_ptr() as *const c_void,
+        &bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+    end_paint(hwnd, &ps);
+}
+
+/// Show the popup on this thread and return when it closes. Called only by the
+/// short-lived helper process (`manager --show-notification`).
+pub fn show_notification_window(message: &str) {
+    unsafe {
+        let safe = sanitize(message, 180);
+        let hinst = get_module_handle_w(null());
+        let class = wide("ManagerToastW");
+        let empty = wide("");
+        let wc = WndClassExW {
+            cb_size: mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            wnd_proc: Some(toast_wndproc),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: hinst,
+            icon: null_mut(),
+            cursor: null_mut(),
+            background: null_mut(),
+            menu_name: null(),
+            class_name: class.as_ptr(),
+            icon_sm: null_mut(),
+        };
+        register_class_ex_w(&wc); // 0 means "already registered"; harmless
+        let mut area: Rect = mem::zeroed();
+        system_parameters_info_w(SPI_GETWORKAREA, 0, &mut area as *mut Rect as *mut c_void, 0);
+        let x = (area.right - TOAST_W - 14).max(0);
+        let y = (area.bottom - TOAST_H - 14).max(0);
+        let state = Box::into_raw(Box::new(ToastState {
+            canvas: Canvas::new(TOAST_W as usize, TOAST_H as usize),
+            fonts: FontSystem::load_embedded(),
+            message: safe,
+            theme: if system_prefers_dark() {
+                Theme::dark()
+            } else {
+                Theme::light()
+            },
+        }));
+        let hwnd = create_window_ex_w(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            empty.as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            TOAST_W,
+            TOAST_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            drop(Box::from_raw(state));
+            return;
+        }
+        set_window_long_ptr_w(hwnd, GWLP_USERDATA, state as isize);
+        show_window(hwnd, SW_SHOWNA);
+        update_window(hwnd);
+        set_timer(hwnd, TOAST_TIMER, TOAST_MS, null());
+        let mut msg: Msg = mem::zeroed();
+        while get_message_w(&mut msg, null_mut(), 0, 0) > 0 {
+            translate_message(&msg);
+            dispatch_message_w(&msg);
+        }
+    }
+}
+
+/// Spawn the custom popup in a helper process so the caller returns at once.
+/// `CREATE_NO_WINDOW` keeps the helper from opening a console window; the popup
+/// it draws is our own topmost custom UI in the lower-right of the work area.
+pub fn notify(message: &str) -> &'static str {
+    use std::os::windows::process::CommandExt;
+    let safe = sanitize(message, 180);
+    let Ok(exe) = std::env::current_exe() else {
+        return "unavailable";
+    };
+    let spawned = std::process::Command::new(exe)
+        .arg("--show-notification")
+        .arg("--")
+        .arg(&safe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok();
+    if spawned {
+        "custom window"
+    } else {
+        "unavailable"
+    }
+}
+
 // ---------------------------------------------------------------- state & host
 
 struct State {
@@ -1434,6 +1638,10 @@ impl Host for WinHost {
             trim_working_set();
             result
         }
+    }
+    fn is_visible(&self) -> bool {
+        // SAFETY: hand-bound IsWindowVisible with our own HWND.
+        unsafe { is_window_visible(self.hwnd) != 0 }
     }
     fn minimize(&mut self) {
         // A tray-started window is already hidden. ShowWindow(SW_MINIMIZE) on a

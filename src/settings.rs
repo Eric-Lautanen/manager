@@ -82,10 +82,22 @@ impl Settings {
     }
 
     pub fn load_in(dir: Option<PathBuf>) -> Self {
+        Self::load_in_checked(dir).unwrap_or_default()
+    }
+
+    /// Like `load_in`, but reports permission/IO errors instead of silently
+    /// returning defaults. The CLI uses this so a hermetic `--config-dir` is
+    /// honest about unreadable files.
+    pub fn load_in_checked(dir: Option<PathBuf>) -> std::io::Result<Self> {
+        match fs::read_to_string(io::config_dir(dir).join("manager.cfg")) {
+            Ok(text) => Ok(Self::from_text(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn from_text(text: &str) -> Self {
         let mut s = Self::default();
-        let Ok(text) = fs::read_to_string(io::config_dir(dir).join("manager.cfg")) else {
-            return s;
-        };
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -154,36 +166,75 @@ impl Settings {
 
     pub fn save_in(&self, dir: Option<PathBuf>) -> std::io::Result<()> {
         let config = io::config_dir(dir).join("manager.cfg");
-        let dir = config.parent().unwrap_or_else(|| std::path::Path::new("."));
-        fs::create_dir_all(dir)?;
-        let mut text = format!(
-            "# manager settings\nlaunch_at_login = {}\nstart_minimized = {}\nrefresh_ms = {}\ncpu_convention = {}\nsort_mode = {}\nonly_my_processes = {}\nhide_system = {}\ntheme = {}\nauto_update = {}\nnotifications = {}\nnative_notifications = {}\n",
-            self.launch_at_login,
-            self.start_minimized,
-            self.refresh_ms,
-            match self.cpu_convention {
-                CpuConvention::Machine => "machine",
-                CpuConvention::Core => "core",
-            },
-            match self.sort_mode {
-                SortMode::Responsive => "responsive",
-                SortMode::Lazy => "lazy",
-            },
-            self.only_my_processes,
-            self.hide_system,
-            match self.theme {
-                ThemeChoice::Auto => "auto",
-                ThemeChoice::Light => "light",
-                ThemeChoice::Medium => "medium",
-                ThemeChoice::Dark => "dark",
-            },
-            self.auto_update,
-            self.notifications,
-            self.native_notifications,
-        );
-        for (key, value) in &self.unknown {
-            text.push_str(&format!("{key} = {value}\n"));
+        if let Some(parent) = config.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let values: Vec<(&str, String)> = vec![
+            ("launch_at_login", self.launch_at_login.to_string()),
+            ("start_minimized", self.start_minimized.to_string()),
+            ("refresh_ms", self.refresh_ms.to_string()),
+            (
+                "cpu_convention",
+                match self.cpu_convention {
+                    CpuConvention::Machine => "machine",
+                    CpuConvention::Core => "core",
+                }
+                .to_owned(),
+            ),
+            (
+                "sort_mode",
+                match self.sort_mode {
+                    SortMode::Responsive => "responsive",
+                    SortMode::Lazy => "lazy",
+                }
+                .to_owned(),
+            ),
+            ("only_my_processes", self.only_my_processes.to_string()),
+            ("hide_system", self.hide_system.to_string()),
+            (
+                "theme",
+                match self.theme {
+                    ThemeChoice::Auto => "auto",
+                    ThemeChoice::Light => "light",
+                    ThemeChoice::Medium => "medium",
+                    ThemeChoice::Dark => "dark",
+                }
+                .to_owned(),
+            ),
+            ("auto_update", self.auto_update.to_string()),
+            ("notifications", self.notifications.to_string()),
+            (
+                "native_notifications",
+                self.native_notifications.to_string(),
+            ),
+        ];
+        let existing = fs::read_to_string(&config).unwrap_or_default();
+        let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+        if lines.is_empty() {
+            lines.push("# manager settings".to_owned());
+        }
+        for (key, value) in &values {
+            let prefix = format!("{key} = ");
+            if let Some(line) = lines
+                .iter_mut()
+                .find(|line| line.trim_start().starts_with(&prefix))
+            {
+                *line = format!("{key} = {value}");
+            } else {
+                lines.push(format!("{key} = {value}"));
+            }
+        }
+        for (key, value) in &self.unknown {
+            let prefix = format!("{key} = ");
+            if !lines
+                .iter()
+                .any(|line| line.trim_start().starts_with(&prefix))
+            {
+                lines.push(format!("{key} = {value}"));
+            }
+        }
+        let mut text = lines.join("\n");
+        text.push('\n');
         fs::write(config, text)
     }
 
@@ -191,38 +242,45 @@ impl Settings {
     pub fn set(&mut self, assignment: &str) -> Result<String, String> {
         let (key, value) = assignment.split_once('=').ok_or("expected key=value")?;
         let (key, value) = (key.trim(), value.trim());
+        let boolean = |value: &str| -> Result<bool, String> {
+            match value.to_ascii_lowercase().as_str() {
+                "true" | "1" | "on" => Ok(true),
+                "false" | "0" | "off" => Ok(false),
+                _ => Err(format!("{key} must be true or false")),
+            }
+        };
         match key {
             "launch_at_login" | "start_minimized" => {
-                let on = match value {
-                    "true" | "1" | "on" => true,
-                    "false" | "0" | "off" => false,
-                    _ => return Err(format!("{key} must be true or false")),
-                };
+                let enabled = boolean(value)?;
                 if key == "launch_at_login" {
-                    self.launch_at_login = on;
+                    self.launch_at_login = enabled;
                 } else {
-                    self.start_minimized = on;
+                    self.start_minimized = enabled;
                 }
             }
             "refresh_ms" => {
-                self.refresh_ms = value.parse().map_err(|_| "refresh_ms must be a number")?;
+                let ms: u64 = value.parse().map_err(|_| "refresh_ms must be a number")?;
+                if !(100..=60_000).contains(&ms) {
+                    return Err("refresh_ms must be between 100 and 60000".into());
+                }
+                self.refresh_ms = ms;
             }
             "cpu_convention" => {
-                self.cpu_convention = match value {
+                self.cpu_convention = match value.to_ascii_lowercase().as_str() {
                     "machine" => CpuConvention::Machine,
                     "core" => CpuConvention::Core,
                     _ => return Err("cpu_convention must be machine or core".into()),
                 };
             }
             "sort_mode" => {
-                self.sort_mode = match value {
+                self.sort_mode = match value.to_ascii_lowercase().as_str() {
                     "responsive" => SortMode::Responsive,
                     "lazy" => SortMode::Lazy,
                     _ => return Err("sort_mode must be responsive or lazy".into()),
                 };
             }
             "theme" => {
-                self.theme = match value {
+                self.theme = match value.to_ascii_lowercase().as_str() {
                     "auto" => ThemeChoice::Auto,
                     "light" => ThemeChoice::Light,
                     "medium" => ThemeChoice::Medium,
@@ -235,22 +293,16 @@ impl Settings {
             | "hide_system"
             | "notifications"
             | "native_notifications" => {
-                let on = match value {
-                    "true" | "1" | "on" => true,
-                    "false" | "0" | "off" => false,
-                    _ => return Err(format!("{key} must be true or false")),
-                };
+                let enabled = boolean(value)?;
                 match key {
-                    "only_my_processes" => self.only_my_processes = on,
-                    "hide_system" => self.hide_system = on,
-                    "notifications" => self.notifications = on,
-                    "native_notifications" => self.native_notifications = on,
-                    _ => self.auto_update = on,
+                    "only_my_processes" => self.only_my_processes = enabled,
+                    "hide_system" => self.hide_system = enabled,
+                    "notifications" => self.notifications = enabled,
+                    "native_notifications" => self.native_notifications = enabled,
+                    _ => self.auto_update = enabled,
                 }
             }
-            _ => {
-                self.unknown.insert(key.to_owned(), value.to_owned());
-            }
+            _ => return Err(format!("unknown setting '{key}'")),
         }
         Ok(format!("{key} = {value}"))
     }

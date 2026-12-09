@@ -81,10 +81,13 @@ Rules are stored in `alerts.cfg`. `for` is how long the condition must hold, `ev
 cooldown. Over (`>`) and under (`<`)
 both work; unsupported subjects are rejected at load time. `manager alerts explain <subject>`
 tells an agent what can be sampled, and `manager --source=fake:alert alerts check --json`
-fires a deterministic rule for tests. Alerts appear as short-lived cards in the lower-right
-of the window; clicking a card selects the process. Native toasts are opt-in with
-`manager settings native_notifications=true`; in-app cards can be turned off with
-`notifications=false`. Windows has a tray icon with Open / Pause updates / Quit and supports
+fires a deterministic rule for tests. Alerts appear as short-lived cards in the lower-right of the window; clicking a card selects
+the process. On Windows a native notification is a **custom-rendered topmost card** drawn by
+manager itself — no PowerShell window — and is also shown automatically when the main window is
+hidden in the tray. Rules pinned to a PID are cancelled when that process exits (or the PID is
+reused). Native cards are opt-in with `manager settings native_notifications=true`; in-app cards
+can be turned off with `notifications=false`. Windows has a tray icon with Open / Pause updates /
+Quit and supports
 `start_minimized = true` to launch hidden into the tray; macOS and Linux do not have a tray
 backend yet and say so rather than pretending.
 

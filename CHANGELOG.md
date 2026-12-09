@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — notification UI, cancellation and CLI correctness
+
+- Replaced the PowerShell toast with a **custom-rendered Win32 notification window**: a topmost,
+  borderless lower-right card drawn with our own Canvas and bundled fonts, spawned in a detached
+  helper with `CREATE_NO_WINDOW`. No console flash, no shell script, no encoding mismatch.
+  `manager notify` now reports a real delivery label (`custom window` / `unavailable`).
+- Alerts are visible when the window is hidden/tray-only (one custom popup per burst), native
+  delivery is bounded to one popup per tick, and toast clicks no longer steal clicks from open
+  dialogs.
+- **PID cancellation**: pinned `pid:N@start` rules are retired when the process exits (and stay
+  retired), unpinned `pid:N` rules cancel on PID reuse, and cancelled rules are removed from
+  `alerts.cfg`. CLI `alerts add` refuses unpinned PIDs; `explain` reports pinning.
+- Alert rules now reject negative thresholds, zero/absurd cooldowns, duplicate names, `:`/`|` in
+  names, `@0` start ticks and unparseable Rate serialisation. Comments and hand-written lines are
+  preserved on save/remove. `AlertState` prunes stale entries and survives backwards clock steps.
+- CLI correctness: `audit`, unknown commands and bad snapshot subcommands no longer sample twice;
+  `audit` reads the rotated log, supports `--tail=N` in both modes and reports invalid NDJSON
+  lines. `list --json` uses `{"u":"Reason"}`, `list --csv` quotes once, `export` honours
+  `--top/--sort/--filter` (including tree), `snapshot` names resolve against `--config-dir`,
+  settings JSON uses lowercase enums and `set` rejects unknown keys and out-of-range refresh.
+- CLI `tame` now spawns a detached restore helper (so the priority really reverts) and reports an
+  `audit_id` matching `tame:start`. `--tree` no longer bypasses the multiple-root kill guard.
+- Added 12 unit and 12 CLI regression tests covering cancellation, PID reuse, rate round-trips,
+  clock jumps, comment preservation, rotated audit, export filters and delivery labels.
+
 ## Unreleased — polish pass
 
 - The editor now fits short windows without clipping (the keyboard hint is hidden when there is

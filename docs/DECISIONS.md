@@ -566,6 +566,45 @@ icons remain unimplemented and are documented as such.
   window, tray Quit exits the process. Tray icon appearance in the notification area and
   macOS/Linux behaviour remain unverified.
 
+## 2026-12-09 — audit-driven hardening
+
+Two read-only audits (CLI + alert/notification) found several correctness and safety gaps. The
+fixes below are deliberate deviations from the first implementation.
+
+**Notification UI.** The PowerShell/WinRT shim is gone. On Windows `platform::notify` spawns a
+short-lived helper of the same binary with `CREATE_NO_WINDOW`; that helper creates a topmost,
+non-activating tool window, draws a lower-right card with `Canvas` + the bundled fonts, and
+auto-closes after six seconds. This keeps the "everything drawn by our renderer" ethos, removes
+the console flash, avoids OEM/UTF-8 mojibake and makes delivery verifiable. macOS/Linux still use
+`osascript`/`notify-send` but now wait for the child (no zombies) and report failure honestly.
+In-app cards remain the primary surface; a hidden/tray-only window triggers one custom popup per
+burst so alerts are never invisible.
+
+**Cancellation.** A rule never used to be cancelled: pinned rules lingered forever, unpinned rules
+could fire on a recycled PID. Now `AlertState` records observed identities; `expire()` retires a
+pinned rule when its `(pid,start)` disappears and cancels an unpinned rule when the same PID
+reappears with a different start. Retired rules are removed from `alerts.cfg` and announced with
+a toast. Never-seen rules stay dormant (the process may not have started yet). `start=0` (OS could
+not report a start time) is rejected as an unreliable pin. Name rules are explicitly dormant and
+re-arm on a match — documented, not silent.
+
+**Rule validity.** Names must be unique and cannot contain `:`/`|`; negative thresholds, zero or
+>24h cooldowns and unsupported subjects are rejected at load time with line numbers. `format_rule`
+no longer emits an unparseable `/s` suffix for Rate metrics. `upsert_in`/`remove_in` edit raw
+lines so comments and hand-written formatting survive. State is keyed by name, pruned on reload,
+and a backwards wall-clock step resets timers instead of freezing alerts.
+
+**CLI accuracy.** `audit` and unknown commands return before sampling (no 300 ms delay, no
+spurious "unsupported OS"). `audit` exposes `audit.1.log`, `--tail=N` in text and JSON, and an
+`invalid_lines` count. `export` applies filters/limits and `snapshot show/open` resolve names
+against `--config-dir`. `settings` is hermetic for autostart, validates keys, preserves comments
+and round-trips lowercase JSON values. `tame` uses a detached restore helper and the correct
+`tame:start` audit id; `--tree` respects the multiple-root kill guard.
+
+**Honest gaps remaining:** macOS/Linux still have no custom notification window or tray icon;
+native `notify-send`/`osascript` delivery remains unverified; the custom popup has no "open this
+process" action yet. These are documented, not claimed as working.
+
 ## Verification notes
 
 - Toolchain here: `rustc 1.99.1`, `cargo 1.99.1`. `std::fs::File::lock` is stable (1.89);

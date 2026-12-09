@@ -246,8 +246,6 @@ fn parse_args(args: &[String]) -> Result<Options, CliError> {
         "--dry-run",
         "--ledger",
         "--tail",
-        "--since",
-        "--action",
     ];
     while i < args.len() {
         let arg = args[i].as_str();
@@ -316,12 +314,23 @@ fn parse_args(args: &[String]) -> Result<Options, CliError> {
                 "--no-redact" => opts.no_redact = true,
                 _ => {}
             }
-        } else if !literal && arg.starts_with('-') && arg != "--diagnose" {
+        } else if !literal && opts.command.first().map(String::as_str) == Some("notify") {
+            // A notification message may legitimately begin with '-'.
+            opts.command.push(arg.to_owned());
+        } else if !literal
+            && arg.starts_with('-')
+            && arg != "--diagnose"
+            && arg != "--show-notification"
+            && arg != "--restore-priority"
+        {
             let name = arg.split('=').next().unwrap_or(arg);
             if !ACTION_FLAGS.contains(&name) && !name.starts_with("--history") {
                 return Err(CliError::usage(format!(
                     "unknown option '{arg}' (try --help)"
                 )));
+            }
+            if opts.command.is_empty() {
+                return Err(CliError::usage(format!("'{arg}' must follow a command")));
             }
             opts.command.push(arg.to_owned());
         } else {
@@ -444,15 +453,19 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
         }
         "schema" => {
             let commands: Vec<_> = [
-                ("list", vec!["--top", "--sort", "--filter"]),
+                ("list", vec!["--top", "--sort", "--filter", "--csv"]),
                 ("info", vec!["<pid|name>"]),
-                ("stats", vec!["--ledger", "--history"]),
+                ("stats", vec!["--ledger", "--history N"]),
                 ("why", vec!["<pid|name>"]),
-                ("export", vec!["<csv|json|md|tree>", "[file]"]),
+                (
+                    "export",
+                    vec!["<csv|json|md|tree>", "[file]", "--top", "--filter"],
+                ),
                 ("slow", vec![]),
                 ("port", vec!["<port>"]),
                 ("alerts", vec!["[list|add|remove|explain|check]"]),
                 ("notify", vec!["<message>"]),
+                ("--show-notification", vec!["<message> (internal helper)"]),
                 ("snapshot", vec!["<save|open|list|show>", "[file]"]),
                 (
                     "kill",
@@ -463,11 +476,28 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                 ("priority", vec!["<pid>", "<level>", "[--dry-run]"]),
                 ("tame", vec!["<pid>", "<level>", "<secs>", "[--dry-run]"]),
                 ("audit", vec!["[--tail N]"]),
-                ("settings", vec!["[key=value]"]),
+                (
+                    "settings",
+                    vec![
+                        "[key=value]",
+                        "launch_at_login",
+                        "start_minimized",
+                        "refresh_ms",
+                        "cpu_convention",
+                        "sort_mode",
+                        "only_my_processes",
+                        "hide_system",
+                        "theme",
+                        "auto_update",
+                        "notifications",
+                        "native_notifications",
+                    ],
+                ),
                 ("scenarios", vec![]),
                 ("capabilities", vec![]),
                 ("schema", vec![]),
                 ("--diagnose", vec![]),
+                ("--help | -h | --version | --render", vec![]),
             ]
             .into_iter()
             .map(|(name, args)| {
@@ -520,26 +550,76 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
             ]));
             return Ok(());
         }
+        "audit" => return audit_command(&opts),
+        "snapshot"
+            if !matches!(
+                opts.command.get(1).map(String::as_str),
+                Some("open") | Some("list") | Some("show") | Some("save") | None
+            ) =>
+        {
+            // `save` needs a snapshot; every other subcommand is handled above.
+            return Err(CliError::usage(format!(
+                "unknown snapshot command '{}'",
+                opts.command.get(1).map(String::as_str).unwrap_or("save")
+            )));
+        }
         "alerts" if !opts.command.get(1).is_some_and(|s| s == "check") => {
             return alerts_command(&opts);
+        }
+        "--restore-priority" => {
+            let values = &opts.command[1..];
+            if values.len() < 6 {
+                return Err(CliError::usage("--restore-priority needs 6 arguments"));
+            }
+            let pid: u32 = values[0].parse().map_err(|_| CliError::usage("bad pid"))?;
+            let level: i32 = values[1]
+                .parse()
+                .map_err(|_| CliError::usage("bad level"))?;
+            let seconds: u64 = values[2]
+                .parse()
+                .map_err(|_| CliError::usage("bad seconds"))?;
+            let start: i64 = values[3]
+                .parse()
+                .map_err(|_| CliError::usage("bad start"))?;
+            let wall: i64 = values[4].parse().map_err(|_| CliError::usage("bad wall"))?;
+            let dir = std::path::PathBuf::from(&values[5]);
+            std::thread::sleep(std::time::Duration::from_secs(seconds.min(3600)));
+            let mut log = AuditLog::new(&dir);
+            let (result, detail) = match crate::sys::actions::set_priority(pid, level) {
+                Ok(()) => ("ok", "priority restored".to_owned()),
+                Err(e) => ("failed", format!("restore failed: {e}")),
+            };
+            let _ = log.record(wall, "tame:end", pid, start, result, &detail);
+            return Ok(());
+        }
+        "--show-notification" => {
+            #[cfg(any(target_os = "windows", manager_check_win))]
+            {
+                let message = opts.command[1..].join(" ");
+                crate::platform::show_notification_window(&message);
+                return Ok(());
+            }
+            #[cfg(not(any(target_os = "windows", manager_check_win)))]
+            {
+                return Err(CliError::unavailable(
+                    "custom notification window is Windows-only",
+                ));
+            }
         }
         "notify" => {
             let message = opts.command[1..].join(" ").trim().to_owned();
             if message.is_empty() {
                 return Err(CliError::usage("notify needs a message"));
             }
-            alert::notify(&message);
+            let delivery = alert::notify(&message);
             if opts.json {
                 print_json(&io::json::object(vec![
-                    ("ok", jbool(true)),
+                    ("ok", jbool(delivery != "unavailable")),
                     ("message", jstring(crate::model::sanitize(&message, 512))),
-                    (
-                        "delivery",
-                        jstring("best-effort; native toast delivery is OS-dependent"),
-                    ),
+                    ("delivery", jstring(delivery)),
                 ]));
             } else {
-                println!("{message}");
+                println!("{}", crate::model::sanitize(&message, 512));
             }
             return Ok(());
         }
@@ -572,7 +652,8 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                 .command
                 .get(2)
                 .ok_or_else(|| CliError::usage("snapshot show needs a file"))?;
-            let snap = io::snapshot::load(std::path::Path::new(file)).map_err(CliError::from)?;
+            let path = snapshot_path(&opts, file);
+            let snap = io::snapshot::load(&path).map_err(CliError::io)?;
             return list(&opts, &snap).map_err(CliError::from);
         }
         "scenarios" => {
@@ -590,14 +671,20 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
         }
         "settings" => {
             let dir = opts.config_dir.clone();
-            let mut settings = Settings::load_in(dir.clone());
+            let mut settings =
+                Settings::load_in_checked(dir.clone()).map_err(|e| CliError::io(e.to_string()))?;
             if let Some(assignment) = opts.command.get(1) {
-                let launch_changed = assignment.trim_start().starts_with("launch_at_login");
+                let launch_changed = assignment
+                    .split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "launch_at_login");
                 let message = settings.set(assignment).map_err(CliError::usage)?;
                 settings
                     .save_in(dir)
                     .map_err(|e| CliError::io(e.to_string()))?;
-                if launch_changed {
+                // With an explicit config dir we never touch the real OS
+                // autostart entry: agent scripts must stay hermetic.
+                let autostart_skipped = launch_changed && opts.config_dir.is_some();
+                if launch_changed && !autostart_skipped {
                     platform::set_launch_at_login(settings.launch_at_login)
                         .map_err(|e| CliError::io(e.to_string()))?;
                 }
@@ -605,6 +692,7 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                     print_json(&io::json::object(vec![
                         ("ok", jbool(true)),
                         ("message", jstring(message)),
+                        ("autostart_skipped", jbool(autostart_skipped)),
                     ]));
                 } else {
                     println!("{message}");
@@ -616,12 +704,29 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                     ("refresh_ms", jnum(settings.refresh_ms as f64)),
                     (
                         "cpu_convention",
-                        jstring(format!("{:?}", settings.cpu_convention)),
+                        jstring(match settings.cpu_convention {
+                            crate::settings::CpuConvention::Machine => "machine",
+                            crate::settings::CpuConvention::Core => "core",
+                        }),
                     ),
-                    ("sort_mode", jstring(format!("{:?}", settings.sort_mode))),
+                    (
+                        "sort_mode",
+                        jstring(match settings.sort_mode {
+                            crate::settings::SortMode::Responsive => "responsive",
+                            crate::settings::SortMode::Lazy => "lazy",
+                        }),
+                    ),
                     ("only_my_processes", jbool(settings.only_my_processes)),
                     ("hide_system", jbool(settings.hide_system)),
-                    ("theme", jstring(format!("{:?}", settings.theme))),
+                    (
+                        "theme",
+                        jstring(match settings.theme {
+                            crate::settings::ThemeChoice::Auto => "auto",
+                            crate::settings::ThemeChoice::Light => "light",
+                            crate::settings::ThemeChoice::Medium => "medium",
+                            crate::settings::ThemeChoice::Dark => "dark",
+                        }),
+                    ),
                     ("auto_update", jbool(settings.auto_update)),
                     ("notifications", jbool(settings.notifications)),
                     ("native_notifications", jbool(settings.native_notifications)),
@@ -642,15 +747,44 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
             return Ok(());
         }
         "snapshot" if opts.command.get(1).is_some_and(|s| s == "open") => {
-            let file = opts.command.get(2).ok_or("snapshot open needs a file")?;
-            let snap = io::snapshot::load(std::path::Path::new(file))?;
+            let file = opts
+                .command
+                .get(2)
+                .ok_or_else(|| CliError::usage("snapshot open needs a file"))?;
+            let path = snapshot_path(&opts, file);
+            let snap = io::snapshot::load(&path).map_err(CliError::io)?;
             let caps: Vec<_> = snap.capabilities.iter().copied().collect();
             return stats(&opts, &snap, &caps, "snapshot").map_err(CliError::from);
         }
         _ => {}
     }
 
-    let (snap, capabilities, source_name) = sample_twice(&opts.source, opts.fake_clock)?;
+    const KNOWN: &[&str] = &[
+        "list",
+        "info",
+        "stats",
+        "why",
+        "alerts",
+        "export",
+        "snapshot",
+        "port",
+        "slow",
+        "kill",
+        "suspend",
+        "resume",
+        "priority",
+        "tame",
+        "capabilities",
+        "--show-notification",
+    ];
+    if !KNOWN.contains(&opts.command[0].as_str()) {
+        return Err(CliError::usage(format!(
+            "unknown command '{}' (try --help)",
+            opts.command[0]
+        )));
+    }
+    let (snap, capabilities, source_name) =
+        sample_twice(&opts.source, opts.fake_clock).map_err(CliError::usage)?;
     ACTION_CLOCK.with(|clock| clock.set(snap.taken_at_wall));
     if source_name == "unsupported" {
         return Err(CliError::unavailable(
@@ -709,36 +843,45 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
             // A one-shot check has no history: treat the condition as already
             // sustained so a rule with `for 30s` can still be tested now.
             state.prime(&rules, snap.taken_at_wall);
+            let cancelled = alert::expire(&snap, &rules, &mut state);
             let fired = alert::evaluate(&snap, &rules, &mut state);
             if opts.json {
-                print_json(&io::json::object(vec![(
-                    "fired",
-                    io::json::Value::Arr(
-                        fired
-                            .iter()
-                            .map(|item| {
-                                io::json::object(vec![
-                                    ("name", jstring(crate::model::sanitize(&item.name, 128))),
-                                    ("subject", jstring(item.subject.clone())),
-                                    ("op", jstring(item.op.to_string())),
-                                    ("value", jnum(item.value)),
-                                    ("threshold", jnum(item.threshold)),
-                                    (
-                                        "pid",
-                                        match item.pid {
-                                            Some(pid) => jnum(pid as f64),
-                                            None => io::json::Value::Null,
-                                        },
-                                    ),
-                                    (
-                                        "message",
-                                        jstring(crate::model::sanitize(&item.message, 512)),
-                                    ),
-                                ])
-                            })
-                            .collect(),
+                print_json(&io::json::object(vec![
+                    (
+                        "cancelled",
+                        io::json::Value::Arr(
+                            cancelled.iter().map(|name| jstring(name.clone())).collect(),
+                        ),
                     ),
-                )]));
+                    (
+                        "fired",
+                        io::json::Value::Arr(
+                            fired
+                                .iter()
+                                .map(|item| {
+                                    io::json::object(vec![
+                                        ("name", jstring(crate::model::sanitize(&item.name, 128))),
+                                        ("subject", jstring(item.subject.clone())),
+                                        ("op", jstring(item.op.to_string())),
+                                        ("value", jnum(item.value)),
+                                        ("threshold", jnum(item.threshold)),
+                                        (
+                                            "pid",
+                                            match item.pid {
+                                                Some(pid) => jnum(pid as f64),
+                                                None => io::json::Value::Null,
+                                            },
+                                        ),
+                                        (
+                                            "message",
+                                            jstring(crate::model::sanitize(&item.message, 512)),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]));
             } else if fired.is_empty() {
                 println!("no alerts fired");
             }
@@ -750,7 +893,7 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
             }
             Ok(())
         }
-        "export" => export(&opts, &snap).map_err(CliError::from),
+        "export" => export(&opts, &snap),
         "snapshot" => {
             let sub = opts.command.get(1).map(String::as_str).unwrap_or("save");
             if sub != "save" {
@@ -1030,50 +1173,32 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
                 mono: snap.taken_at_mono,
             };
             if is_tame {
-                act::tame(&snap, pid, level, seconds, &mut audit, &clock, Some(dir))
-                    .map_err(action_error)?;
+                let (current, actual_start, wall) =
+                    act::tame_begin(&snap, pid, level, seconds, &mut audit, &clock)
+                        .map_err(action_error)?;
+                let helper = vec![
+                    "--restore-priority".to_owned(),
+                    pid.to_string(),
+                    current.to_string(),
+                    seconds.min(3600).to_string(),
+                    actual_start.to_string(),
+                    wall.to_string(),
+                    dir.display().to_string(),
+                ];
+                if !crate::platform::spawn_detached(&helper) {
+                    // Fail safe: never leave a process at the wrong priority.
+                    let _ = crate::sys::actions::set_priority(pid, current);
+                    return Err(CliError::io(
+                        "could not start the restore helper; priority was restored immediately",
+                    ));
+                }
+                control_result(&opts, "tame:start", pid, actual_start, false, extra);
             } else {
                 act::priority(&snap, pid, level, &mut audit, &clock).map_err(action_error)?;
+                control_result(&opts, "priority", pid, start, false, extra);
             }
-            control_result(
-                &opts,
-                if is_tame { "tame" } else { "priority" },
-                pid,
-                start,
-                false,
-                extra,
-            );
             if !opts.json {
                 println!("{} set for pid {pid}", opts.command[0]);
-            }
-            Ok(())
-        }
-        "audit" => {
-            let text = AuditLog::new(&io::config_dir(opts.config_dir.clone()))
-                .read()
-                .map_err(|e| CliError::io(e.to_string()))?;
-            if opts.json {
-                let mut entries: Vec<io::json::Value> = text
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .filter_map(|line| io::json::parse(line).ok())
-                    .collect();
-                if let Some(tail) = opts.command.iter().position(|a| a == "--tail") {
-                    let n: usize = opts
-                        .command
-                        .get(tail + 1)
-                        .ok_or_else(|| CliError::usage("--tail needs a number"))?
-                        .parse()
-                        .map_err(|_| CliError::usage("--tail needs a number"))?;
-                    let skip = entries.len().saturating_sub(n);
-                    entries = entries.into_iter().skip(skip).collect();
-                }
-                print_json(&io::json::object(vec![(
-                    "entries",
-                    io::json::Value::Arr(entries),
-                )]));
-            } else {
-                print!("{text}");
             }
             Ok(())
         }
@@ -1081,6 +1206,77 @@ fn execute(args: Vec<String>) -> Result<(), CliError> {
             "unknown command '{other}' (try --help)"
         ))),
     }
+}
+
+fn parse_tail(opts: &Options) -> Result<Option<usize>, CliError> {
+    for (index, arg) in opts.command.iter().enumerate() {
+        if let Some(value) = arg.strip_prefix("--tail=") {
+            return Ok(Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::usage("--tail needs a number"))?,
+            ));
+        }
+        if arg == "--tail" {
+            let value = opts
+                .command
+                .get(index + 1)
+                .ok_or_else(|| CliError::usage("--tail needs a number"))?;
+            return Ok(Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::usage("--tail needs a number"))?,
+            ));
+        }
+    }
+    Ok(None)
+}
+
+fn audit_command(opts: &Options) -> Result<(), CliError> {
+    let dir = io::config_dir(opts.config_dir.clone());
+    let text = AuditLog::new(&dir)
+        .read_all()
+        .map_err(|e| CliError::io(e.to_string()))?;
+    let tail = parse_tail(opts)?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let (entries, invalid): (Vec<_>, usize) = if opts.json {
+        let mut entries = Vec::new();
+        let mut invalid = 0;
+        for line in &lines {
+            match io::json::parse(line) {
+                Ok(value) => entries.push(value),
+                Err(_) => invalid += 1,
+            }
+        }
+        (entries, invalid)
+    } else {
+        (Vec::new(), 0)
+    };
+    if opts.json {
+        let mut entries = entries;
+        if let Some(n) = tail {
+            let skip = entries.len().saturating_sub(n);
+            entries = entries.into_iter().skip(skip).collect();
+        }
+        print_json(&io::json::object(vec![
+            ("entries", io::json::Value::Arr(entries)),
+            ("invalid_lines", jnum(invalid as f64)),
+            ("sources", jstring("audit.1.log + audit.log")),
+        ]));
+    } else {
+        let mut lines = lines;
+        if let Some(n) = tail {
+            let skip = lines.len().saturating_sub(n);
+            lines = lines.into_iter().skip(skip).collect();
+        }
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    Ok(())
 }
 
 fn signal_name(signal: Signal) -> &'static str {
@@ -1138,7 +1334,7 @@ fn action_error(error: act::ActError) -> CliError {
         ActError::MultipleMatches(_) => CliError::refused(error.to_string()),
         ActError::Protected(_) => CliError::refused(error.to_string()),
         ActError::Os(Action::Unsupported(_)) => CliError::unavailable(error.to_string()),
-        ActError::Os(Action::Os(5)) => CliError::unavailable(error.to_string()),
+        ActError::Os(Action::Os(5 | 13 | 1)) => CliError::unavailable(error.to_string()),
         ActError::Os(Action::Os(_)) => CliError::from(error.to_string()),
         ActError::Io(_) => CliError::io(error.to_string()),
     }
@@ -1175,6 +1371,30 @@ fn action_flags(args: &[String]) -> Result<bool, CliError> {
     Ok(dry)
 }
 
+fn history_arg(opts: &Options) -> Result<Option<usize>, CliError> {
+    for (index, arg) in opts.command.iter().enumerate() {
+        if let Some(value) = arg.strip_prefix("--history=") {
+            return Ok(Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::usage("bad --history"))?,
+            ));
+        }
+        if arg == "--history" {
+            let value = opts
+                .command
+                .get(index + 1)
+                .ok_or_else(|| CliError::usage("--history needs N"))?;
+            return Ok(Some(
+                value
+                    .parse()
+                    .map_err(|_| CliError::usage("bad --history"))?,
+            ));
+        }
+    }
+    Ok(None)
+}
+
 fn sort_value(p: &crate::model::ProcessRecord, key: &str) -> f64 {
     match key {
         "cpu" => p.cpu_pct.value().unwrap_or(-1.0) as f64,
@@ -1185,18 +1405,55 @@ fn sort_value(p: &crate::model::ProcessRecord, key: &str) -> f64 {
     }
 }
 
-fn export(opts: &Options, snap: &Snapshot) -> Result<(), String> {
-    let format = opts.command.get(1).ok_or("export needs a format")?.as_str();
+fn rows_json(rows: &[&crate::model::ProcessRecord]) -> String {
+    let values: Vec<_> = rows
+        .iter()
+        .map(|p| {
+            io::json::object(vec![
+                ("pid", jnum(p.id.pid as f64)),
+                ("start", jnum(p.id.start as f64)),
+                ("name", jstring(p.display_name())),
+                ("state", jstring(p.state.as_str())),
+                ("cpu_pct", metric_json(p.cpu_pct.map(|v| v as f64))),
+                ("mem", metric_json(p.mem.map(|v| v as f64))),
+            ])
+        })
+        .collect();
+    io::json::stringify(&io::json::object(vec![(
+        "processes",
+        io::json::Value::Arr(values),
+    )]))
+}
+
+fn export(opts: &Options, snap: &Snapshot) -> Result<(), CliError> {
+    let format = opts
+        .command
+        .get(1)
+        .ok_or_else(|| CliError::usage("export needs a format"))?
+        .as_str();
     let expression = match opts.filter.as_deref() {
         Some(spec) if spec.starts_with('@') => {
             let path = io::config_dir(opts.config_dir.clone()).join("filters.cfg");
-            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let saved = query::parse_saved_filters(&text)?;
-            Some(saved.get(&spec[1..]).ok_or("unknown saved filter")?.clone())
+            let text = std::fs::read_to_string(path).map_err(|e| CliError::io(e.to_string()))?;
+            let saved = query::parse_saved_filters(&text).map_err(CliError::usage)?;
+            Some(
+                saved
+                    .get(&spec[1..])
+                    .ok_or_else(|| CliError::usage("unknown saved filter"))?
+                    .clone(),
+            )
         }
         other => other.map(str::to_owned),
     };
-    let rows = query::filter(snap, expression.as_deref().unwrap_or(""));
+    let mut rows = query::filter(snap, expression.as_deref().unwrap_or(""));
+    if opts.sort == "name" {
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+    } else {
+        rows.sort_by(|a, b| sort_value(b, &opts.sort).total_cmp(&sort_value(a, &opts.sort)));
+    }
+    if let Some(top) = opts.top {
+        rows.truncate(top);
+    }
     let text = match format {
         "csv" => {
             let mut out = String::from("pid,start,name,state,cpu_pct,mem_bytes,threads,cpu_time\n");
@@ -1215,10 +1472,7 @@ fn export(opts: &Options, snap: &Snapshot) -> Result<(), String> {
             }
             out
         }
-        "json" => format!(
-            "{}\n",
-            io::json::stringify(&io::snapshot::to_value(snap, !opts.no_redact))
-        ),
+        "json" => format!("{}\n", rows_json(&rows)),
         "md" => {
             let mut out =
                 String::from("| PID | Name | State | CPU% | Memory |\n|---|---|---|---|---|\n");
@@ -1237,24 +1491,31 @@ fn export(opts: &Options, snap: &Snapshot) -> Result<(), String> {
         "tree" => {
             let mut out = String::new();
             let tree = query::tree(snap);
-            fn render(nodes: &[query::Node<'_>], out: &mut String) {
+            let visible: std::collections::HashSet<_> = rows.iter().map(|p| p.id).collect();
+            fn render(
+                nodes: &[query::Node<'_>],
+                visible: &std::collections::HashSet<crate::model::ProcessId>,
+                out: &mut String,
+            ) {
                 for node in nodes {
-                    out.push_str(&format!(
-                        "{}{} ({})\n",
-                        "  ".repeat(node.depth),
-                        node.process.display_name(),
-                        node.process.id.pid
-                    ));
-                    render(&node.children, out);
+                    if visible.contains(&node.process.id) {
+                        out.push_str(&format!(
+                            "{}{} ({})\n",
+                            "  ".repeat(node.depth),
+                            node.process.display_name(),
+                            node.process.id.pid
+                        ));
+                    }
+                    render(&node.children, visible, out);
                 }
             }
-            render(&tree, &mut out);
+            render(&tree, &visible, &mut out);
             out
         }
-        other => return Err(format!("unknown export format '{other}'")),
+        other => return Err(CliError::usage(format!("unknown export format '{other}'"))),
     };
     if let Some(path) = opts.command.get(2) {
-        std::fs::write(path, text).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| CliError::io(e.to_string()))?;
     } else {
         print!("{text}");
     }
@@ -1292,7 +1553,7 @@ fn list(opts: &Options, snap: &Snapshot) -> Result<(), String> {
         println!("pid,start,name,state,cpu_pct,mem_bytes,threads,cpu_time");
         for p in &rows {
             println!(
-                "{},{},\"{}\",\"{}\",{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 p.id.pid,
                 p.id.start,
                 io::csv_cell(&p.display_name()),
@@ -1344,20 +1605,18 @@ fn list(opts: &Options, snap: &Snapshot) -> Result<(), String> {
 }
 
 fn list_json(rows: &[&crate::model::ProcessRecord]) {
-    println!("{{\"processes\":[");
-    for (i, p) in rows.iter().enumerate() {
-        let comma = if i + 1 == rows.len() { "" } else { "," };
-        println!(
-            "{{\"pid\":{},\"start\":{},\"name\":{},\"state\":{},\"cpu_pct\":{},\"mem\":{}}}{comma}",
-            p.id.pid,
-            p.id.start,
-            io::json_string(&p.display_name()),
-            io::json_string(p.state.as_str()),
-            json_metric(p.cpu_pct.map(|v| v as f64)),
-            json_metric(p.mem.map(|v| v as f64)),
-        );
+    println!("{}", rows_json(rows));
+}
+
+/// Resolve a snapshot argument: literal paths win, otherwise a name from
+/// `snapshot list` is looked up in the config folder.
+fn snapshot_path(opts: &Options, file: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(file);
+    if path.is_absolute() || path.exists() {
+        path
+    } else {
+        io::config_dir(opts.config_dir.clone()).join(path)
     }
-    println!("]}}");
 }
 
 fn alerts_path(opts: &Options) -> std::path::PathBuf {
@@ -1406,19 +1665,12 @@ fn alerts_command(opts: &Options) -> Result<(), CliError> {
             if next.len() != 1 {
                 return Err(CliError::usage("alerts add accepts exactly one rule"));
             }
-            if rules.iter().any(|rule| rule.name == next[0].name) {
-                return Err(CliError::refused(format!(
-                    "rule '{}' already exists; use alerts remove first",
-                    next[0].name
-                )));
+            if alert::is_unpinned(&next[0]) {
+                return Err(CliError::usage(
+                    "pid:N rules can retarget after PID reuse; use pid:N@start",
+                ));
             }
-            let mut text = text;
-            if !text.ends_with('\n') && !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(line.trim());
-            text.push('\n');
-            std::fs::write(&path, text).map_err(|e| CliError::io(e.to_string()))?;
+            alert::upsert_in(opts.config_dir.clone(), &next[0]).map_err(CliError::io)?;
             if opts.json {
                 print_json(&io::json::object(vec![
                     ("ok", jbool(true)),
@@ -1434,15 +1686,11 @@ fn alerts_command(opts: &Options) -> Result<(), CliError> {
                 .command
                 .get(2)
                 .ok_or_else(|| CliError::usage("alerts remove needs a rule name"))?;
-            let kept: Vec<_> = rules
-                .iter()
-                .filter(|rule| rule.name != *name)
-                .cloned()
-                .collect();
-            if kept.len() == rules.len() {
+            if !rules.iter().any(|rule| rule.name == *name) {
                 return Err(CliError::not_found(format!("no rule named '{name}'")));
             }
-            alert::save_in(opts.config_dir.clone(), &kept).map_err(CliError::from)?;
+            alert::remove_in(opts.config_dir.clone(), std::slice::from_ref(name))
+                .map_err(CliError::io)?;
             if opts.json {
                 print_json(&io::json::object(vec![
                     ("ok", jbool(true)),
@@ -1459,15 +1707,25 @@ fn alerts_command(opts: &Options) -> Result<(), CliError> {
                 .get(2)
                 .ok_or_else(|| CliError::usage("alerts explain needs a subject"))?;
             let supported = alert::supported(subject);
+            let pinned = alert::parse(&format!("probe: {subject} > 1"))
+                .ok()
+                .and_then(|rules| rules.first().map(|rule| !alert::is_unpinned(rule)));
+            let note = if pinned == Some(false) {
+                "unpinned pid can retarget after PID reuse; use pid:N@start"
+            } else if supported {
+                "sampled on this platform"
+            } else {
+                "not sampled on this platform"
+            };
             if opts.json {
                 print_json(&io::json::object(vec![
                     ("subject", jstring(subject)),
                     ("supported", jbool(supported)),
+                    ("pinned", pinned.map(jbool).unwrap_or(io::json::Value::Null)),
+                    ("note", jstring(note)),
                 ]));
-            } else if supported {
-                println!("{subject}: supported");
             } else {
-                println!("{subject}: not sampled on this platform");
+                println!("{subject}: {note}");
             }
             Ok(())
         }
@@ -1565,15 +1823,7 @@ fn stats(
             ("capabilities", io::json::Value::Arr(caps)),
             ("own_tick_us", jnum(snap.own_tick_us as f64)),
         ];
-        if let Some(index) = opts.command.iter().position(|a| a == "--history") {
-            let n: usize = opts
-                .command
-                .get(index + 1)
-                .ok_or_else(|| CliError::usage("--history needs N".to_owned()))
-                .map_err(|e| e.message)?
-                .parse()
-                .map_err(|_| CliError::usage("bad --history".to_owned()))
-                .map_err(|e| e.message)?;
+        if let Some(n) = history_arg(opts).map_err(|e| e.message)? {
             let recent: Vec<_> = snap.history.iter().rev().take(n.max(1)).collect();
             let values: Vec<f64> = recent
                 .iter()
@@ -1659,13 +1909,7 @@ fn stats(
             println!("{line}");
         }
     }
-    if let Some(index) = opts.command.iter().position(|a| a == "--history") {
-        let n: usize = opts
-            .command
-            .get(index + 1)
-            .ok_or("--history needs N")?
-            .parse()
-            .map_err(|_| "bad --history")?;
+    if let Some(n) = history_arg(opts).map_err(|e| e.message)? {
         let recent: Vec<_> = snap.history.iter().rev().take(n.max(1)).collect();
         let values: Vec<f32> = recent.iter().filter_map(|p| p.cpu.value()).collect();
         if values.is_empty() {
@@ -1719,14 +1963,6 @@ fn metric_json(m: Metric<f64>) -> io::json::Value {
         Metric::Value(v) if v.is_finite() => jnum(v),
         Metric::Value(_) => io::json::Value::Null,
         Metric::Unavailable(reason) => io::json::object(vec![("u", jstring(reason.as_str()))]),
-    }
-}
-
-fn json_metric(m: Metric<f64>) -> String {
-    match m {
-        Metric::Value(v) if v.is_finite() => v.to_string(),
-        Metric::Value(_) => "null".into(),
-        Metric::Unavailable(r) => io::json_string(r.as_str()),
     }
 }
 

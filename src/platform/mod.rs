@@ -140,6 +140,11 @@ pub trait Host {
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn quit(&mut self);
+    /// Whether the main window is currently visible. Tray-only starts are
+    /// hidden; alerts then need a separate visible surface.
+    fn is_visible(&self) -> bool {
+        true
+    }
 
     /// Relaunch the app with administrator privileges. `Ok(())` means a new
     /// elevated instance was started (the caller should then quit this one);
@@ -284,6 +289,79 @@ pub trait Handler {
 /// Open the window and run the event loop until quit.
 pub fn run(handler: impl Handler + 'static) -> Result<()> {
     backend::run(Box::new(handler))
+}
+
+/// Best-effort native notification. Returns a short, machine-readable delivery
+/// label. On Windows this spawns a helper that draws our own custom-rendered
+/// topmost popup — no shell, no console, no PowerShell. Other platforms use
+/// their native helper and say when that is unavailable.
+#[cfg(any(target_os = "windows", manager_check_win))]
+pub fn notify(message: &str) -> &'static str {
+    windows::notify(message)
+}
+
+#[cfg(not(any(target_os = "windows", manager_check_win)))]
+pub fn notify(message: &str) -> &'static str {
+    let safe = crate::model::sanitize(message, 180);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Wait for the helper so the child is reaped and delivery is real.
+        if std::process::Command::new("notify-send")
+            .arg("manager")
+            .arg(&safe)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return "notify-send";
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script =
+            "on run argv\n  display notification (item 1 of argv) with title \"manager\"\nend run";
+        if std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .arg(&safe)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return "osascript";
+        }
+    }
+    eprintln!("manager alert: {safe}");
+    "unavailable"
+}
+
+/// Spawn a detached helper of this same executable. On Windows the helper is
+/// created with CREATE_NO_WINDOW so no console flashes; the helper itself may
+/// open its own custom-drawn window if it needs one.
+pub fn spawn_detached(args: &[String]) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn().is_ok()
+}
+
+/// Draw the custom notification window in a helper process (Windows only).
+#[cfg(any(target_os = "windows", manager_check_win))]
+pub fn show_notification_window(message: &str) {
+    windows::show_notification_window(message);
 }
 
 /// Single-instance handoff where a backend supports it. `file` is the path

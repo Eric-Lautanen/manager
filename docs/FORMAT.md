@@ -125,6 +125,19 @@ io: pid:1234@1765123200000 disk.read > 10m
   `age`.
 - Unsupported subjects (per-process GPU/network, system GPU, etc.) are rejected with a
   line-numbered parse error. An unavailable sampled metric never fires.
+- Rule names must be unique and cannot contain `:` or `|`. Negative thresholds, `every 0s`,
+  durations over 24h and `pid:N@0` are rejected. Start ticks must be positive: `0` means the OS
+  could not report one and cannot safely pin a PID.
+- Prefer `pid:N@start`. When that exact identity disappears the rule is **cancelled**: it stops
+  firing and is removed from `alerts.cfg`. An unpinned `pid:N` is cancelled if the PID reappears
+  with a different start tick (PID reuse). Name rules are dormant when nothing matches and
+  re-arm on a later match; system rules never expire.
+- `manager alerts check --json` reports a `cancelled` array alongside `fired`. Live GUI
+  evaluation obeys sustain/cooldown; the one-shot check primes sustain so a `for 30s` rule can
+  be tested immediately.
+- `manager notify <message>` shows a custom-rendered lower-right notification window on
+  Windows (no shell, no console); `--json` reports the delivery label. On macOS/Linux it uses
+  the desktop helper and says when delivery is unavailable.
 - `manager alerts list|add|remove|explain|check --json` manages rules for agents. `check` is a
   one-shot test: it primes sustain timers as though the condition already held, so a rule with
   `for 30s` can be verified immediately. `manager notify <message>` sends a best-effort native
@@ -149,7 +162,9 @@ Newline-delimited JSON objects, one per action, appended atomically:
   without parsing `detail`.
 - Capped at ~500 KiB; on rotation rename to `audit.1.log` (one backup), then start fresh.
 - Contains **no command lines, environment blocks or full paths**.
-- Readable by the CLI (`manager audit [--json] [--tail N]`) so agents can see exactly what happened.
+- Readable by the CLI (`manager audit [--json] [--tail N] [--tail=N]`) so agents can see exactly
+  what happened. The single rotated `audit.1.log` is included (oldest first), and `--json`
+  reports `invalid_lines` for truncated or corrupt NDJSON.
 - Dry runs are logged with actions like `kill:dry-run` and `result: "dry-run"`.
 - Failed actions are logged too, with the OS error as `result`.
 

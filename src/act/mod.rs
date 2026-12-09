@@ -205,21 +205,23 @@ pub fn priority<C: Clock>(
 
 /// Time-boxed, auto-reverting priority change. The timer lives in a short-lived thread; no
 /// resident helper is installed. A failure to restore is logged as such.
-pub fn tame<C: Clock>(
+/// Apply a tame and record it, without starting the revert timer. Returns the
+/// values a caller needs to restore the priority later. The GUI uses a thread;
+/// the one-shot CLI spawns a detached helper because its own thread would die
+/// with the process.
+pub fn tame_begin<C: Clock>(
     snapshot: &Snapshot,
     pid: u32,
     level: i32,
     seconds: u64,
     audit: &mut AuditLog,
     clock: &C,
-    config_dir: Option<PathBuf>,
-) -> Result<(), ActError> {
+) -> Result<(i32, i64, i64), ActError> {
     let process = snapshot
         .find_pid(pid)
         .ok_or_else(|| ActError::NotFound(pid.to_string()))?;
     let current = process.priority.value().unwrap_or(0);
     let start = process.id.start;
-    let dir = io::config_dir(config_dir);
     let wall = clock.now_wall();
     priority(snapshot, pid, level, audit, clock)?;
     audit.record(
@@ -230,6 +232,20 @@ pub fn tame<C: Clock>(
         "ok",
         &format!("level {level} for {seconds}s, was {current}"),
     )?;
+    Ok((current, start, wall))
+}
+
+pub fn tame<C: Clock>(
+    snapshot: &Snapshot,
+    pid: u32,
+    level: i32,
+    seconds: u64,
+    audit: &mut AuditLog,
+    clock: &C,
+    config_dir: Option<PathBuf>,
+) -> Result<(), ActError> {
+    let (current, start, wall) = tame_begin(snapshot, pid, level, seconds, audit, clock)?;
+    let dir = io::config_dir(config_dir);
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(seconds.min(3600)));
         let mut log = AuditLog::new(&dir);
@@ -260,6 +276,11 @@ pub fn kill<C: Clock>(
     clock: &C,
 ) -> Result<Vec<ProcessId>, ActError> {
     let roots = resolve(snapshot, target)?;
+    // `--tree` expands every matched root, so the multiple-root guard has to
+    // look at the roots, not the expanded (and deduplicated) descendant list.
+    if roots.len() > 1 && !options.all {
+        return Err(ActError::MultipleMatches(roots.len()));
+    }
     let mut ids = Vec::new();
     for root in &roots {
         if options.tree {
@@ -353,6 +374,32 @@ mod tests {
         let mut fake_system = ProcessRecord::new(99, 100, "system");
         fake_system.path = Metric::Value("C:\\apps\\system.exe".into());
         assert!(!is_protected(&fake_system));
+    }
+
+    #[test]
+    fn tree_kill_still_requires_all_for_multiple_roots() {
+        use crate::io::AuditLog;
+        use crate::time::FakeClock;
+        let snap = crate::sys::make_source("fake:steady")
+            .unwrap()
+            .sample()
+            .unwrap();
+        let dir = std::env::temp_dir().join("manager-tree-guard");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut audit = AuditLog::new(&dir);
+        let clock = FakeClock { wall: 1, mono: 0 };
+        // "browser" matches both browser processes; --tree must not bypass --all.
+        let result = kill(
+            &snap,
+            "browser",
+            KillOptions {
+                tree: true,
+                ..KillOptions::default()
+            },
+            &mut audit,
+            &clock,
+        );
+        assert!(matches!(result, Err(ActError::MultipleMatches(_))));
     }
 
     #[test]
