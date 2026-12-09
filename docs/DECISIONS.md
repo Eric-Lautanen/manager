@@ -605,6 +605,12 @@ and round-trips lowercase JSON values. `tame` uses a detached restore helper and
 native `notify-send`/`osascript` delivery remains unverified; the custom popup has no "open this
 process" action yet. These are documented, not claimed as working.
 
+## 2026-12-09 — session geometry version
+
+A saved 1280×720 rect silently overrode the new screen-derived default on upgrade. `session.txt`
+now writes `geometry_version=2`; older geometry is dropped while tab/sort survive. This keeps
+user resizes within a version but lets the default change roll out cleanly.
+
 ## 2026-12-09 — Alerts tab, tray lifecycle, layout density
 
 **Alerts tab.** A 7th tab shows every rule with pause/delete. Rather than a second sidecar file,

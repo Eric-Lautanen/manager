@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — session geometry version
+
+- `session.txt` now carries a `geometry_version`. Geometry saved by the previous 1280×720
+  default is ignored, so the screen-derived centered size actually takes effect on upgrade;
+  tab/sort are preserved. Verified live: 1920×1200 screen → 800×900 window at x=560, y=150.
+- State/CPU headers shortened to `ST` / `CPU%` so they no longer crowd each other.
+
 ## Unreleased — Alerts tab, tray lifecycle, dynamic size, tighter columns
 
 - New **Alerts** tab (`Ctrl+7`, palette entry) lists every configured rule with its condition,

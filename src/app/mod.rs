@@ -38,7 +38,7 @@ const HEADER_Y: f32 = TITLE_H + 13.0;
 // HEADER_Y + 10 puts the first row's text 29 px below the header's, matching
 // the 28 px between process rows. The old +26 left a whole empty line.
 const ROW_Y: f32 = HEADER_Y + 10.0;
-const COLUMN_WIDTHS: [f32; 8] = [54.0, 210.0, 34.0, 62.0, 96.0, 48.0, 54.0, 50.0];
+const COLUMN_WIDTHS: [f32; 8] = [54.0, 210.0, 28.0, 60.0, 96.0, 48.0, 54.0, 50.0];
 const FOOTER_H: f32 = 26.0;
 const MIN_WIDTH: f32 = 480.0;
 /// Shared geometry for Connections / Users / Startup / Services list tabs.
@@ -584,6 +584,10 @@ const PALETTE: &[(&str, PaletteAction)] = &[
     ("quit", PaletteAction::Quit),
 ];
 
+/// Bump when default window sizing changes: saved geometry from an older
+/// version is ignored so the new screen-derived default actually takes effect.
+const GEOMETRY_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Default)]
 struct Session {
     geometry: Option<WindowGeometry>,
@@ -595,13 +599,13 @@ fn session_path() -> PathBuf {
     io::config_dir(None).join("session.txt")
 }
 
-#[cfg(not(test))]
-fn load_session() -> Session {
-    let Ok(text) = fs::read_to_string(session_path()) else {
-        return Session::default();
-    };
+fn parse_session(text: &str) -> Session {
     let mut s = Session::default();
+    let mut version = 0;
     for line in text.lines() {
+        if let Some(v) = line.strip_prefix("geometry_version=") {
+            version = v.parse().unwrap_or(0);
+        }
         if let Some(v) = line.strip_prefix("x=") {
             if let Ok(n) = v.parse() {
                 s.geometry.as_mut().map(|g| g.x = n).unwrap_or_else(|| {
@@ -615,6 +619,32 @@ fn load_session() -> Session {
                 });
             }
         }
+        if let Some(v) = line.strip_prefix("y=") {
+            if let Ok(n) = v.parse() {
+                if let Some(g) = s.geometry.as_mut() {
+                    g.y = n;
+                }
+            }
+        }
+        if let Some(v) = line.strip_prefix("width=") {
+            if let Ok(n) = v.parse() {
+                if let Some(g) = s.geometry.as_mut() {
+                    g.width = n;
+                }
+            }
+        }
+        if let Some(v) = line.strip_prefix("height=") {
+            if let Ok(n) = v.parse() {
+                if let Some(g) = s.geometry.as_mut() {
+                    g.height = n;
+                }
+            }
+        }
+        if let Some(v) = line.strip_prefix("maximized=") {
+            if let Some(g) = s.geometry.as_mut() {
+                g.maximized = v.eq_ignore_ascii_case("true") || v == "1";
+            }
+        }
         if let Some(v) = line.strip_prefix("tab=") {
             s.tab = v.parse().unwrap_or(0);
         }
@@ -622,7 +652,19 @@ fn load_session() -> Session {
             s.sort = v.parse().unwrap_or(0);
         }
     }
+    // Tab/sort survive an upgrade; geometry from an older sizing scheme does not.
+    if version != GEOMETRY_VERSION {
+        s.geometry = None;
+    }
     s
+}
+
+#[cfg(not(test))]
+fn load_session() -> Session {
+    match fs::read_to_string(session_path()) {
+        Ok(text) => parse_session(&text),
+        Err(_) => Session::default(),
+    }
 }
 
 fn save_session(s: &Session) {
@@ -631,7 +673,10 @@ fn save_session(s: &Session) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let mut text = format!("tab={}\nsort={}\n", s.tab, s.sort);
+    let mut text = format!(
+        "geometry_version={}\ntab={}\nsort={}\n",
+        GEOMETRY_VERSION, s.tab, s.sort
+    );
     if let Some(g) = s.geometry {
         text.push_str(&format!(
             "x={}\ny={}\nwidth={}\nheight={}\nmaximized={}\n",
@@ -2594,10 +2639,8 @@ impl App {
         let headers = [
             "PID".to_owned(),
             "NAME".to_owned(),
-            "STATE".to_owned(),
-            format_cpu(Metric::Value(self.smooth_system_cpu.unwrap_or_else(|| {
-                self.snapshot.system.cpu_total.value().unwrap_or(0.0)
-            }))),
+            "ST".to_owned(),
+            "CPU%".to_owned(),
             format_bytes(self.snapshot.system.mem_used),
             "THDS".to_owned(),
             "CPU T".to_owned(),
@@ -6217,6 +6260,24 @@ mod tests {
         app.run_menu_action(5, &mut host);
         assert!(app.menu.is_none());
         assert_eq!(host.clipboard.as_deref(), Some(id.pid.to_string().as_str()));
+    }
+
+    #[test]
+    fn stale_session_geometry_is_ignored() {
+        let old = "geometry_version=1\ntab=2\nsort=1\nx=729\ny=0\nwidth=1280\nheight=720\nmaximized=false\n";
+        let s = parse_session(old);
+        assert!(
+            s.geometry.is_none(),
+            "old 1280x720 must not override the dynamic default"
+        );
+        assert_eq!(s.tab, 2);
+        assert_eq!(s.sort, 1);
+        let current =
+            "geometry_version=2\ntab=6\nx=100\ny=80\nwidth=800\nheight=900\nmaximized=false\n";
+        let s = parse_session(current);
+        let g = s.geometry.expect("current geometry is kept");
+        assert_eq!((g.width, g.height), (800, 900));
+        assert_eq!(s.tab, 6);
     }
 
     #[test]
