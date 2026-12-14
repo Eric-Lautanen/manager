@@ -23,27 +23,27 @@ Shortcuts are in [docs/KEYMAP.md](docs/KEYMAP.md).
 
 **Processes — dark theme**
 
-![Processes, dark theme](screenshots/processes-dark.png)
+![Processes, dark theme](screenshots/manager-processes-dark.png)
 
 **Processes — light theme**
 
-![Processes, light theme](screenshots/processes-light.png)
+![Processes, light theme](screenshots/manager-processes-light.png)
 
 **Performance — dark theme**
 
-![Performance, dark theme](screenshots/performance-dark.png)
+![Performance, dark theme](screenshots/manager-performance-dark.png)
 
 **Performance — light theme**
 
-![Performance, light theme](screenshots/performance-light.png)
+![Performance, light theme](screenshots/manager-performance-light.png)
 
 **Connections — light theme**
 
-![Connections, light theme](screenshots/connections-light.png)
+![Connections, light theme](screenshots/manager-connections-light.png)
 
 **Alerts — dark theme**
 
-![Alerts, dark theme](screenshots/alerts-dark.png)
+![Alerts, dark theme](screenshots/manager-alerts-dark.png)
 
 ## Build
 

@@ -1326,6 +1326,7 @@ unsafe fn paint_toast(hwnd: Hwnd, st: &mut ToastState) {
 /// Show the popup on this thread and return when it closes. Called only by the
 /// short-lived helper process (`manager --show-notification`).
 pub fn show_notification_window(message: &str) {
+    // SAFETY: hand-bound Win32/GDI calls with local handles and buffers sized for each call.
     unsafe {
         let safe = sanitize(message, 180);
         let hinst = get_module_handle_w(null());
@@ -1658,6 +1659,7 @@ impl Host for WinHost {
         // A tray-started window is already hidden. ShowWindow(SW_MINIMIZE) on a
         // hidden window can make it visible-and-iconic, which would undo
         // start_minimized on the first heartbeat.
+        // SAFETY: both calls use our own HWND, which is valid for the lifetime of self.
         unsafe {
             if is_window_visible(self.hwnd) == 0 {
                 return;
@@ -1970,6 +1972,7 @@ fn write_std(handle_id: u32, s: &str) {
         // SAFETY: hand-bound OS call copied from editor commit ea6672b78ebdf168c55c42338df7cebbd4a6a6ae; its FFI is audited in docs/EDITOR_FINDINGS.md.
         unsafe { attach_console(ATTACH_PARENT_PROCESS) };
     }
+    // SAFETY: hand-bound Win32 calls; the returned handle is checked for NULL before use.
     unsafe {
         // The std handle is a console, a redirected file/pipe, or (when the
         // GUI subsystem started us detached) NULL — in which case the attach

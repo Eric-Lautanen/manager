@@ -14,6 +14,9 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Install X11 development files
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
       - name: Windows artifact
