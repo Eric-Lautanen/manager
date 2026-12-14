@@ -5334,10 +5334,16 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let mut source_name = "fake:steady".to_owned();
     let mut theme = "dark".to_owned();
     let mut out = "out.ppm".to_owned();
-    let mut width = 1280usize;
-    let mut height = 720usize;
+    // Match the window the app actually opens at on a normal desktop, so README
+    // screenshots are the same shape as the real thing rather than a wide canvas.
+    let (default_w, default_h) = crate::platform::default_size(1920, 1080);
+    let mut width = default_w as usize;
+    let mut height = default_h as usize;
     let mut alert_count = 0usize;
     let mut alert_editor = false;
+    let mut view = "processes";
+    let mut detail = false;
+    let mut ticks = 2usize;
     for item in spec {
         if let Some(v) = item.strip_prefix("source=") {
             source_name = v.into();
@@ -5355,6 +5361,15 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         }
         if item == "alertedit" {
             alert_editor = true;
+        }
+        if let Some(v) = item.strip_prefix("view=") {
+            view = v;
+        }
+        if item == "detail" {
+            detail = true;
+        }
+        if let Some(v) = item.strip_prefix("ticks=") {
+            ticks = v.parse().unwrap_or(2).max(2);
         }
         if !item.contains('=') {
             out = item.clone();
@@ -5380,14 +5395,16 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let source =
         make_source(&source_name).map_err(|e| crate::error::Error::Usage(e.to_string()))?;
     let mut sampler = Sampler::new(source, clock.clone());
-    sampler
-        .tick()
-        .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
-    clock.wall.set(1_765_123_201);
-    clock.mono.set(1000);
     let mut snap = sampler
         .tick()
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
+    for n in 1..ticks {
+        clock.wall.set(1_765_123_200 + n as i64);
+        clock.mono.set(n as u64 * 1000);
+        snap = sampler
+            .tick()
+            .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
+    }
     // Golden renders must be deterministic: the real sampler timing is measured with Instant.
     snap.own_tick_us = 0;
     let capabilities = sampler.capabilities();
@@ -5410,8 +5427,16 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     app.sort = SortKey::Cpu;
     app.sort_ascending = false;
     app.selection = None;
-    if spec.iter().any(|item| item == "view=alerts") {
-        app.tab = Tab::Alerts;
+    app.tab = match view {
+        "performance" => Tab::Performance,
+        "connections" => Tab::Connections,
+        "users" => Tab::Users,
+        "startup" => Tab::Startup,
+        "services" => Tab::Services,
+        "alerts" => Tab::Alerts,
+        _ => Tab::Processes,
+    };
+    if app.tab == Tab::Alerts {
         app.alert_rules = crate::alert::parse(
             "cpu hot: cpu.total > 90 for 30s\n\
              browser mem: pid:100@2000 mem > 500m paused\n\
@@ -5422,6 +5447,10 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     }
     if alert_editor {
         app.open_alert_editor(crate::model::ProcessId::new(100, 2000));
+    }
+    if detail {
+        app.selection = app.snapshot.processes.first().map(|p| p.id);
+        app.show_detail = true;
     }
     for _ in 0..alert_count.min(4) {
         app.toasts.push(AlertToast {

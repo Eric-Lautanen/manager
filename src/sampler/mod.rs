@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn scenarios_are_all_scripted() {
-        assert_eq!(SCENARIOS.len(), 7);
+        assert_eq!(SCENARIOS.len(), 8);
         for name in SCENARIOS {
             assert!(FakeSource::new(name).is_ok());
         }

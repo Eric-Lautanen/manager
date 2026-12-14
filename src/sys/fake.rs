@@ -9,7 +9,7 @@ use crate::model::{
 use crate::sys::{Source, SourceError};
 use std::collections::BTreeSet;
 
-pub const SCENARIOS: [&str; 7] = [
+pub const SCENARIOS: [&str; 8] = [
     "steady",
     "churn",
     "unavailable",
@@ -17,6 +17,7 @@ pub const SCENARIOS: [&str; 7] = [
     "hung",
     "big",
     "alert",
+    "demo",
 ];
 
 pub struct FakeSource {
@@ -200,6 +201,56 @@ impl Source for FakeSource {
                 p.parent_pid = Some(1);
                 processes.push(p);
             }
+        }
+        if self.scenario == "demo" {
+            // A fuller, recognisable desktop for README screenshots. Rates are per tick and
+            // become CPU percentages in the sampler.
+            let rows: &[(u32, &str, f64, u64, u32)] = &[
+                (4, "System", 0.08, 120, 16),
+                (520, "csrss.exe", 0.01, 12, 6),
+                (600, "wininit.exe", 0.0, 8, 4),
+                (640, "lsass.exe", 0.02, 40, 8),
+                (680, "services.exe", 0.01, 14, 7),
+                (720, "svchost.exe", 0.04, 30, 12),
+                (1024, "svchost.exe", 0.03, 24, 10),
+                (1180, "dwm.exe", 0.24, 160, 32),
+                (2150, "explorer.exe", 0.16, 220, 40),
+                (3300, "SearchIndexer.exe", 0.12, 180, 22),
+                (4100, "MsMpEng.exe", 0.20, 300, 28),
+                (5200, "chrome.exe", 0.45, 620, 36),
+                (5212, "chrome.exe", 0.30, 410, 28),
+                (5230, "chrome.exe", 0.18, 240, 20),
+                (6100, "msedge.exe", 0.22, 350, 26),
+                (7200, "code.exe", 0.35, 480, 32),
+                (7400, "WindowsTerminal.exe", 0.06, 90, 14),
+                (7520, "powershell.exe", 0.04, 60, 10),
+                (8000, "cargo.exe", 0.50, 210, 12),
+                (8012, "rustc.exe", 0.30, 160, 8),
+                (9100, "discord.exe", 0.10, 280, 30),
+                (9200, "Spotify.exe", 0.08, 190, 24),
+                (10010, "notepad.exe", 0.01, 20, 6),
+                (10100, "PhoneExperienceHost.exe", 0.03, 110, 18),
+            ];
+            processes = rows
+                .iter()
+                .enumerate()
+                .map(|(i, (pid, name, rate, mem_mb, threads))| {
+                    let mut p = self.process(
+                        *pid,
+                        name,
+                        10_000 + i as i64,
+                        5.0 + rate * t as f64,
+                        *mem_mb * 1024 * 1024,
+                    );
+                    p.threads = Metric::Value(*threads);
+                    p.user = Metric::Value(if *pid < 100 {
+                        "SYSTEM".into()
+                    } else {
+                        "user".into()
+                    });
+                    p
+                })
+                .collect();
         }
         snap.processes = processes;
         snap.connections = vec![

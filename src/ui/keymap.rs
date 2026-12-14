@@ -225,18 +225,18 @@ mod tests {
         assert!(parse_keys_cfg("no equals sign\n").is_err());
     }
 
-    /// The README table is a paste of [`markdown_table`], between the markers.
+    /// The keymap doc table is a paste of [`markdown_table`], between the markers.
     #[test]
-    fn readme_table_is_current() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
-        let readme = std::fs::read_to_string(&path).expect("README.md");
-        let start = readme
+    fn keymap_doc_table_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/KEYMAP.md");
+        let doc = std::fs::read_to_string(&path).expect("docs/KEYMAP.md");
+        let start = doc
             .find(README_START)
-            .expect("README lacks the keymap start marker");
-        let rest = &readme[start + README_START.len()..];
+            .expect("KEYMAP doc lacks the keymap start marker");
+        let rest = &doc[start + README_START.len()..];
         let end = rest
             .find(README_END)
-            .expect("README lacks the keymap end marker");
+            .expect("KEYMAP doc lacks the keymap end marker");
         // A Windows checkout is CRLF; the table is generated with bare
         // newlines, and that difference is not drift.
         let pasted = rest[..end].replace("\r\n", "\n");
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(
             pasted,
             markdown_table().trim_matches('\n'),
-            "README's shortcut table is stale; it is a paste of keymap::markdown_table()"
+            "KEYMAP doc's shortcut table is stale; it is a paste of keymap::markdown_table()"
         );
     }
 
