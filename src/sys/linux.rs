@@ -121,11 +121,17 @@ impl Source for LinuxSource {
             ))
         })?;
         let cpu_seconds = |t: parse::CpuTicks| (t.busy() as f64 / self.ticks) as f32;
-        snap.system.cpu_user = Metric::Value((stat.total.user as f64 / self.ticks) as f32);
-        snap.system.cpu_kernel = Metric::Value((stat.total.system as f64 / self.ticks) as f32);
-        snap.system.cpu_idle = Metric::Value((stat.total.idle as f64 / self.ticks) as f32);
+        // `user+kernel` must equal the documented busy total (nice, irq, softirq and steal
+        // included), or the headline CPU % and the ledger disagree with per-core bars.
+        snap.system.cpu_user =
+            Metric::Value((stat.total.user + stat.total.nice) as f64 / self.ticks);
+        snap.system.cpu_kernel = Metric::Value(
+            (stat.total.system + stat.total.irq + stat.total.softirq + stat.total.steal) as f64
+                / self.ticks,
+        );
+        snap.system.cpu_idle = Metric::Value(stat.total.idle as f64 / self.ticks);
         snap.system.cpu_irq =
-            Metric::Value(((stat.total.irq + stat.total.softirq) as f64 / self.ticks) as f32);
+            Metric::Value((stat.total.irq + stat.total.softirq) as f64 / self.ticks);
         snap.system.cores = stat
             .cores
             .iter()
@@ -160,13 +166,10 @@ impl Source for LinuxSource {
         snap.system.uptime_secs = Metric::Value(snap.taken_at_wall as u64 - stat.btime);
         snap.churn = stat.processes_created;
 
-        for disk in parse::diskstats(&Self::read(Path::new("/proc/diskstats"))?) {
-            if disk.name.starts_with("loop") || disk.name.starts_with("ram") {
-                continue;
-            }
-            snap.system.disk_read_bps = Metric::Value(disk.read_sectors as f64 * 512.0);
-            snap.system.disk_write_bps = Metric::Value(disk.write_sectors as f64 * 512.0);
-        }
+        let disks = parse::diskstats(&Self::read(Path::new("/proc/diskstats"))?);
+        let (read_sectors, write_sectors) = parse::disk_totals(&disks);
+        snap.system.disk_read_bps = Metric::Value(read_sectors as f64 * 512.0);
+        snap.system.disk_write_bps = Metric::Value(write_sectors as f64 * 512.0);
         if let Ok(text) = Self::read(Path::new("/proc/net/dev")) {
             let mut rx = 0u64;
             let mut tx = 0u64;

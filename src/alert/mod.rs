@@ -424,13 +424,22 @@ fn compact_value(metric: Metric, value: f64) -> String {
             } else {
                 (1.0, "")
             };
-            if unit.is_empty() || (value / scale).fract() == 0.0 {
+            if unit.is_empty() {
+                // `as u64` silently truncated sub-unit thresholds such as `1.5` to `1`.
+                if value.fract() == 0.0 {
+                    format!("{}", value as u64)
+                } else {
+                    format!("{value}")
+                }
+            } else if (value / scale).fract() == 0.0 {
                 format!("{}{}", (value / scale) as u64, unit)
             } else {
-                format!("{value:.0}")
+                // Keep the exact byte/rate value; a suffix would round the threshold.
+                format!("{value}")
             }
         }
-        _ => format!("{value:.0}"),
+        _ if value.fract() == 0.0 => format!("{}", value as u64),
+        _ => format!("{value}"),
     }
 }
 
@@ -926,6 +935,19 @@ mod tests {
         let snap = snapshot();
         let rules = parse("gone: proc:not-installed cpu > 1\n").unwrap();
         assert!(evaluate(&snap, &rules, &mut AlertState::default()).is_empty());
+    }
+
+    #[test]
+    fn format_rule_keeps_fractional_thresholds() {
+        let rules =
+            parse("fine: cpu.total > 1.5\nrate: disk.read > 2048.5\nscaled: mem.used > 1.5k\n")
+                .unwrap();
+        let text: String = rules.iter().map(format_rule).collect::<Vec<_>>().join("\n");
+        let reparsed = parse(&text).unwrap();
+        assert_eq!(
+            reparsed, rules,
+            "rewriting alerts.cfg changed a threshold: {text}"
+        );
     }
 
     #[test]

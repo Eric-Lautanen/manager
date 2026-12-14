@@ -93,11 +93,32 @@ pub fn parse_utc(text: &str) -> Option<i64> {
     let hour: i64 = text[11..13].parse().ok()?;
     let minute: i64 = text[14..16].parse().ok()?;
     let second: i64 = text[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 59
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
     {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
@@ -138,5 +159,10 @@ mod tests {
             assert_eq!(parse_utc(&format_utc(secs)), Some(secs));
         }
         assert!(parse_utc("not a date").is_none());
+        assert!(parse_utc("2025-02-31T00:00:00Z").is_none());
+        assert!(parse_utc("2025-04-31T00:00:00Z").is_none());
+        assert!(parse_utc("2025-13-01T00:00:00Z").is_none());
+        assert!(parse_utc("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_utc("2025-02-29T00:00:00Z").is_none());
     }
 }

@@ -125,17 +125,10 @@ impl AuditLog {
         result: &str,
         detail: &str,
     ) -> std::io::Result<()> {
-        let dir = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
         // A separate advisory lock serialises GUI workers and separate CLI processes. std's
         // File::lock is stable; advisory locks can be ignored by other software but our own
-        // writers all take it, which is the race we control.
-        let guard = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("audit.lock"))?;
+        // writers and readers all take it, which is the race we control.
+        let guard = self.lock_file()?;
         guard.lock()?;
         if fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0) >= AUDIT_CAP_BYTES {
             let rotated = self.path.with_extension("1.log");
@@ -158,7 +151,20 @@ impl AuditLog {
         file.sync_all()
     }
 
+    fn lock_file(&self) -> std::io::Result<fs::File> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("audit.lock"))
+    }
+
     pub fn read(&self) -> std::io::Result<String> {
+        let guard = self.lock_file()?;
+        guard.lock_shared()?;
         let mut text = String::new();
         match fs::File::open(&self.path) {
             Ok(mut f) => {
@@ -173,6 +179,8 @@ impl AuditLog {
     /// Current log plus the single rotated backup, oldest first. An absent
     /// backup is fine; a missing current log is fine too.
     pub fn read_all(&self) -> std::io::Result<String> {
+        let guard = self.lock_file()?;
+        guard.lock_shared()?;
         let mut text = String::new();
         let rotated = self.path.with_extension("1.log");
         if let Ok(mut f) = fs::File::open(&rotated) {

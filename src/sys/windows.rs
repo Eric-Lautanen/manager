@@ -219,10 +219,28 @@ const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
 const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
 const ERROR_NO_MORE_FILES: u32 = 18;
+const REALTIME_PRIORITY_CLASS: u32 = 0x0000_0100;
 const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
 const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+/// Map a Win32 priority class to the nice-like scale used by `set_priority`: negative is
+/// *more* favourable. The representative values are chosen so a read/set/read round trip is
+/// stable (`actions::set_priority` uses the same class boundaries).
+fn priority_level(class: u32) -> Option<i32> {
+    match class {
+        0 => None,
+        REALTIME_PRIORITY_CLASS => Some(-20),
+        HIGH_PRIORITY_CLASS => Some(-10),
+        ABOVE_NORMAL_PRIORITY_CLASS => Some(-5),
+        NORMAL_PRIORITY_CLASS => Some(0),
+        BELOW_NORMAL_PRIORITY_CLASS => Some(5),
+        IDLE_PRIORITY_CLASS => Some(19),
+        _ => Some(0),
+    }
+}
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<FileTime>() == 8);
@@ -425,14 +443,9 @@ impl WindowsSource {
                     } else {
                         Metric::Unavailable(Unavailable::AccessDenied)
                     };
-                    let class = GetPriorityClass(handle);
-                    let priority = match class {
-                        0 => Metric::Unavailable(Unavailable::AccessDenied),
-                        IDLE_PRIORITY_CLASS => Metric::Value(-2),
-                        BELOW_NORMAL_PRIORITY_CLASS => Metric::Value(-1),
-                        HIGH_PRIORITY_CLASS => Metric::Value(1),
-                        ABOVE_NORMAL_PRIORITY_CLASS => Metric::Value(2),
-                        _ => Metric::Value(0),
+                    let priority = match priority_level(GetPriorityClass(handle)) {
+                        Some(level) => Metric::Value(level),
+                        None => Metric::Unavailable(Unavailable::AccessDenied),
                     };
                     let mut counters = ProcessMemoryCounters {
                         size: std::mem::size_of::<ProcessMemoryCounters>() as u32,
@@ -629,10 +642,10 @@ impl Source for WindowsSource {
             let mut kernel = FileTime::default();
             let mut user = FileTime::default();
             if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
-                snap.system.cpu_user = Metric::Value(user.seconds() as f32);
-                snap.system.cpu_idle = Metric::Value(idle.seconds() as f32);
+                snap.system.cpu_user = Metric::Value(user.seconds());
+                snap.system.cpu_idle = Metric::Value(idle.seconds());
                 snap.system.cpu_kernel =
-                    Metric::Value((kernel.seconds() - idle.seconds()).max(0.0) as f32);
+                    Metric::Value((kernel.seconds() - idle.seconds()).max(0.0));
                 snap.capabilities.insert(Capability::CpuTotal);
             }
             let mut status = MemoryStatusEx {
@@ -725,5 +738,35 @@ impl Source for WindowsSource {
 
     fn name(&self) -> String {
         "windows:win32".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::actions::priority_class;
+
+    #[test]
+    fn priority_classes_round_trip_through_the_nice_like_scale() {
+        for class in [
+            IDLE_PRIORITY_CLASS,
+            BELOW_NORMAL_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS,
+            ABOVE_NORMAL_PRIORITY_CLASS,
+            HIGH_PRIORITY_CLASS,
+        ] {
+            let level = priority_level(class).expect("a real class");
+            assert_eq!(
+                priority_class(level),
+                class,
+                "class {class:#x} must round-trip"
+            );
+        }
+        // More favourable (negative) levels must never read back as less favourable.
+        assert!(priority_level(HIGH_PRIORITY_CLASS).unwrap() < 0);
+        assert!(priority_level(ABOVE_NORMAL_PRIORITY_CLASS).unwrap() < 0);
+        assert!(priority_level(BELOW_NORMAL_PRIORITY_CLASS).unwrap() > 0);
+        assert!(priority_level(IDLE_PRIORITY_CLASS).unwrap() > 0);
+        assert_eq!(priority_level(0), None);
     }
 }

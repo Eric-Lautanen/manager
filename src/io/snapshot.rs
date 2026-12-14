@@ -141,11 +141,15 @@ fn state_from(text: Option<&str>) -> ProcessState {
 }
 
 fn process_value(p: &ProcessRecord, redact: bool) -> Value {
+    let sensitive = || Metric::Unavailable(Unavailable::Unknown);
     let cmdline = if redact {
-        Metric::Unavailable(Unavailable::Unknown)
+        sensitive()
     } else {
         p.cmdline.clone()
     };
+    // Paths can contain home-directory and project names: `docs/FORMAT.md` promises the
+    // same default redaction for paths and command lines.
+    let path = if redact { sensitive() } else { p.path.clone() };
     json::object(vec![
         ("pid", json::num(p.id.pid as f64)),
         ("start", json::num(p.id.start as f64)),
@@ -157,7 +161,7 @@ fn process_value(p: &ProcessRecord, redact: bool) -> Value {
                 .map(|v| json::num(v as f64))
                 .unwrap_or(Value::Null),
         ),
-        ("path", str_metric(p.path.clone())),
+        ("path", str_metric(path)),
         ("cmdline", str_metric(cmdline)),
         ("user", str_metric(p.user.clone())),
         ("cpu_pct", metric_value(p.cpu_pct.map(|v| v as f64))),
@@ -336,10 +340,10 @@ pub fn to_value(snapshot: &Snapshot, redact: bool) -> Value {
         ("host", json::string("local")),
         ("capabilities", capabilities),
         ("cpu_total", metric_value(s.cpu_total.map(|v| v as f64))),
-        ("cpu_user", metric_value(s.cpu_user.map(|v| v as f64))),
-        ("cpu_kernel", metric_value(s.cpu_kernel.map(|v| v as f64))),
-        ("cpu_idle", metric_value(s.cpu_idle.map(|v| v as f64))),
-        ("cpu_irq", metric_value(s.cpu_irq.map(|v| v as f64))),
+        ("cpu_user", metric_value(s.cpu_user)),
+        ("cpu_kernel", metric_value(s.cpu_kernel)),
+        ("cpu_idle", metric_value(s.cpu_idle)),
+        ("cpu_irq", metric_value(s.cpu_irq)),
         ("cores", cores),
         ("mem_total", metric_value(s.mem_total.map(|v| v as f64))),
         ("mem_used", metric_value(s.mem_used.map(|v| v as f64))),
@@ -474,10 +478,10 @@ pub fn from_value(v: &Value) -> Result<Snapshot, String> {
         .unwrap_or_default();
     let s = &mut snap.system;
     s.cpu_total = read_metric(v.get("cpu_total")).map(|v| v as f32);
-    s.cpu_user = read_metric(v.get("cpu_user")).map(|v| v as f32);
-    s.cpu_kernel = read_metric(v.get("cpu_kernel")).map(|v| v as f32);
-    s.cpu_idle = read_metric(v.get("cpu_idle")).map(|v| v as f32);
-    s.cpu_irq = read_metric(v.get("cpu_irq")).map(|v| v as f32);
+    s.cpu_user = read_metric(v.get("cpu_user"));
+    s.cpu_kernel = read_metric(v.get("cpu_kernel"));
+    s.cpu_idle = read_metric(v.get("cpu_idle"));
+    s.cpu_irq = read_metric(v.get("cpu_irq"));
     s.cores = v
         .get("cores")
         .and_then(Value::as_array)
@@ -676,10 +680,16 @@ mod tests {
         assert_eq!(restored.processes[0].cpu_pct, snap.processes[0].cpu_pct);
 
         let redacted = to_value(&snap, true);
-        let cmd = redacted.get("processes").and_then(Value::as_array).unwrap()[0]
-            .get("cmdline")
-            .unwrap();
-        assert!(cmd.get("u").is_some());
+        let first = &redacted.get("processes").and_then(Value::as_array).unwrap()[0];
+        for field in ["cmdline", "path"] {
+            assert!(
+                first.get(field).unwrap().get("u").is_some(),
+                "{field} not redacted"
+            );
+        }
+        let plain = to_value(&snap, false);
+        let first_plain = &plain.get("processes").and_then(Value::as_array).unwrap()[0];
+        assert!(first_plain.get("path").unwrap().get("v").is_some());
     }
 
     #[test]

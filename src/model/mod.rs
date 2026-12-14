@@ -185,10 +185,11 @@ impl MemoryHealth {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemRecord {
     pub cpu_total: Metric<f32>,
-    pub cpu_user: Metric<f32>,
-    pub cpu_kernel: Metric<f32>,
-    pub cpu_idle: Metric<f32>,
-    pub cpu_irq: Metric<f32>,
+    /// Cumulative seconds: f64 keeps a 1 s delta representable even after months of uptime.
+    pub cpu_user: Metric<f64>,
+    pub cpu_kernel: Metric<f64>,
+    pub cpu_idle: Metric<f64>,
+    pub cpu_irq: Metric<f64>,
     pub cores: Vec<CoreRecord>,
     pub mem_total: Metric<u64>,
     pub mem_used: Metric<u64>,

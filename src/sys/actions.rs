@@ -29,6 +29,24 @@ impl fmt::Display for ActionError {
     }
 }
 
+/// Map a nice-like level onto a Win32 priority class. Pure so it can be round-trip tested
+/// against the reader in `sys::windows`; negative levels are more favourable.
+#[cfg(windows)]
+pub(crate) fn priority_class(level: i32) -> u32 {
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+    match level.clamp(-20, 19) {
+        level if level <= -10 => HIGH_PRIORITY_CLASS,
+        level if level < 0 => ABOVE_NORMAL_PRIORITY_CLASS,
+        0 => NORMAL_PRIORITY_CLASS,
+        level if level < 10 => BELOW_NORMAL_PRIORITY_CLASS,
+        _ => IDLE_PRIORITY_CLASS,
+    }
+}
+
 /// Set a process's scheduling priority. The value is nice-like: -20 (most favourable) … 19.
 /// Windows maps it onto its coarse priority classes; macOS and Linux use `setpriority`.
 pub fn set_priority(pid: u32, level: i32) -> Result<(), ActionError> {
@@ -37,11 +55,6 @@ pub fn set_priority(pid: u32, level: i32) -> Result<(), ActionError> {
     {
         use std::ffi::c_void;
         const PROCESS_SET_INFORMATION: u32 = 0x0200;
-        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
-        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
-        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
         extern "system" {
             fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
             fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
@@ -55,18 +68,7 @@ pub fn set_priority(pid: u32, level: i32) -> Result<(), ActionError> {
             if handle.is_null() {
                 return Err(ActionError::Os(GetLastError() as i32));
             }
-            let class = if level <= -10 {
-                HIGH_PRIORITY_CLASS
-            } else if level < 0 {
-                ABOVE_NORMAL_PRIORITY_CLASS
-            } else if level == 0 {
-                NORMAL_PRIORITY_CLASS
-            } else if level < 10 {
-                BELOW_NORMAL_PRIORITY_CLASS
-            } else {
-                IDLE_PRIORITY_CLASS
-            };
-            let ok = SetPriorityClass(handle, class) != 0;
+            let ok = SetPriorityClass(handle, priority_class(level)) != 0;
             let error = if ok { 0 } else { GetLastError() as i32 };
             CloseHandle(handle);
             if ok {

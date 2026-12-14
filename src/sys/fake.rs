@@ -90,8 +90,8 @@ impl Source for FakeSource {
         snap.system = SystemRecord {
             // Rates are set by the sampler; the source reports cumulative seconds.
             cpu_total: Metric::Unavailable(Unavailable::NotYetSampled),
-            cpu_user: Metric::Value(system_user as f32),
-            cpu_kernel: Metric::Value(system_kernel as f32),
+            cpu_user: Metric::Value(system_user),
+            cpu_kernel: Metric::Value(system_kernel),
             cpu_idle: Metric::Value(1000.0),
             cpu_irq: Metric::Value(5.0),
             cores: (0..4)

@@ -94,6 +94,16 @@ impl<'a> Parser<'a> {
         Some(b)
     }
 
+    fn hex4(&mut self) -> Result<u32, String> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let c = self.bump().ok_or("short unicode escape")?;
+            let digit = (c as char).to_digit(16).ok_or("bad unicode escape")?;
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+
     fn skip_space(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
             self.pos += 1;
@@ -193,13 +203,25 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let mut code = 0u32;
-                            for _ in 0..4 {
-                                let c = self.bump().ok_or("short unicode escape")?;
-                                let digit = (c as char).to_digit(16).ok_or("bad unicode escape")?;
-                                code = code * 16 + digit;
-                            }
-                            let ch = char::from_u32(code).ok_or("invalid codepoint")?;
+                            let code = self.hex4()?;
+                            let scalar = if (0xD800..=0xDBFF).contains(&code) {
+                                // A high surrogate must be followed by a low surrogate; JSON
+                                // encodes astral characters as a pair of \uXXXX escapes.
+                                if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
+                                    return Err("unpaired high surrogate".into());
+                                }
+                                let low = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("bad low surrogate".into());
+                                }
+                                0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                            } else {
+                                if (0xDC00..=0xDFFF).contains(&code) {
+                                    return Err("unpaired low surrogate".into());
+                                }
+                                code
+                            };
+                            let ch = char::from_u32(scalar).ok_or("invalid codepoint")?;
                             out.push(ch);
                         }
                         _ => return Err("unknown escape".into()),
@@ -354,6 +376,18 @@ mod tests {
         ]);
         let text = stringify(&value);
         assert_eq!(parse(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn surrogate_pair_escapes_decode_to_one_scalar() {
+        let value = parse(r#""\uD83D\uDE00""#).unwrap();
+        assert_eq!(value.as_str(), Some("😀"));
+        assert!(
+            parse(r#""\uD83D""#).is_err(),
+            "lone high surrogate accepted"
+        );
+        assert!(parse(r#""\uDE00""#).is_err(), "lone low surrogate accepted");
+        assert!(parse(r#""\uD83D\u0041""#).is_err(), "bad pair accepted");
     }
 
     #[test]

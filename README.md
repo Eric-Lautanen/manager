@@ -1,5 +1,12 @@
 # manager
 
+[![CI](https://github.com/Eric-Lautanen/manager/actions/workflows/ci.yml/badge.svg)](https://github.com/Eric-Lautanen/manager/actions/workflows/ci.yml)
+[![Release](https://github.com/Eric-Lautanen/manager/actions/workflows/release.yml/badge.svg)](https://github.com/Eric-Lautanen/manager/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](Cargo.toml)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
+
 A small, native, dependency-free system monitor and process manager. **Every process, every
 resource, one calm window, the same on Windows, macOS and Linux.** It tells you what each number
 means, and it is never the thing slowing your machine down.

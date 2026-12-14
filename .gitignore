@@ -1,6 +1,26 @@
+# Build output
 /target/
 /target2/
 /target3/
+**/*.rs.bk
+*.pdb
+
+# Local scratch / temporary files
 /tmp/
+*.tmp
 *.log
+
+# OS metadata
 .DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# Editor / IDE state
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

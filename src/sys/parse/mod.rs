@@ -220,6 +220,36 @@ pub struct DiskStat {
     pub io_ticks_ms: u64,
 }
 
+/// Return the whole device a partition entry belongs to, if it looks like one.
+/// `/proc/diskstats` lists both `sda` and `sda1`; counting both double-counts I/O.
+fn disk_parent(name: &str) -> Option<&str> {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if base.is_empty() || base == name {
+        return None;
+    }
+    // NVMe and MMC partitions use a `p` separator: `nvme0n1p1` → `nvme0n1`.
+    Some(base.strip_suffix('p').unwrap_or(base))
+}
+
+/// Machine-wide disk sectors, excluding loop/ram pseudo-devices and partitions whose whole
+/// device is also present. Pure so it is testable with fixtures on every OS.
+pub fn disk_totals(disks: &[DiskStat]) -> (u64, u64) {
+    let names: std::collections::BTreeSet<&str> = disks.iter().map(|d| d.name.as_str()).collect();
+    let mut read = 0u64;
+    let mut write = 0u64;
+    for disk in disks {
+        if disk.name.starts_with("loop") || disk.name.starts_with("ram") {
+            continue;
+        }
+        if disk_parent(&disk.name).is_some_and(|parent| names.contains(parent)) {
+            continue;
+        }
+        read = read.saturating_add(disk.read_sectors);
+        write = write.saturating_add(disk.write_sectors);
+    }
+    (read, write)
+}
+
 pub fn diskstats(text: &str) -> Vec<DiskStat> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -329,5 +359,18 @@ mod tests {
         assert_eq!(disks[0].io_ticks_ms, 800);
         assert_eq!(loadavg("0.10 0.20 0.30 1/100 1234"), Some([0.1, 0.2, 0.3]));
         assert_eq!(uptime("123.45 678.90"), Some(123.45));
+    }
+
+    #[test]
+    fn disk_totals_sum_whole_devices_and_skip_partitions_and_loops() {
+        // name, reads, read sectors, ..., writes, write sectors, ..., io_ticks
+        let text = concat!(
+            " 8 0 sda 1 100 2 3 200 4 5 6 7 0 0 0\n",
+            " 8 1 sda1 1 900 2 3 900 4 5 6 7 0 0 0\n",
+            " 7 0 loop0 1 500 2 3 500 4 5 6 7 0 0 0\n",
+            "259 0 nvme0n1 1 300 2 3 400 4 5 6 7 0 0 0\n",
+            "259 1 nvme0n1p1 1 700 2 3 800 4 5 6 7 0 0 0\n",
+        );
+        assert_eq!(disk_totals(&diskstats(text)), (400, 600));
     }
 }

@@ -170,6 +170,8 @@ struct RowView<'a> {
     cpu: Metric<f32>,
     group: Option<String>,
     is_group: bool,
+    /// The displayed total omits unavailable members; label it as a lower bound.
+    partial: bool,
     /// Unscaled px to shift the NAME column for a tree/expanded-group child.
     indent: f32,
 }
@@ -981,6 +983,7 @@ impl App {
                         ),
                         group: None,
                         is_group: false,
+                        partial: p.mem.reason().is_some(),
                         indent: 0.0,
                     });
                 }
@@ -1002,6 +1005,7 @@ impl App {
                             return None;
                         }
                         group.memory = group.members.iter().filter_map(|p| p.mem.value()).sum();
+                        group.partial = group.members.iter().any(|p| p.mem.reason().is_some());
                         Some(group)
                     })
                     .collect();
@@ -1049,6 +1053,7 @@ impl App {
                             cpu: Metric::Value(self.smooth_for(p.id, p.cpu_pct.value())),
                             group: None,
                             is_group: false,
+                            partial: p.mem.reason().is_some(),
                             indent: 0.0,
                         });
                         continue;
@@ -1070,6 +1075,7 @@ impl App {
                         ),
                         group: Some(key.clone()),
                         is_group: true,
+                        partial: group.partial,
                         indent: 0.0,
                     });
                     if open {
@@ -1083,6 +1089,7 @@ impl App {
                                 ),
                                 group: Some(key.clone()),
                                 is_group: false,
+                                partial: member.mem.reason().is_some(),
                                 indent: 20.0,
                             });
                         }
@@ -1204,6 +1211,7 @@ impl App {
                 cpu: Metric::Value(self.smooth_for(node.process.id, node.process.cpu_pct.value())),
                 group: None,
                 is_group: false,
+                partial: node.process.mem.reason().is_some(),
                 indent: node.depth as f32 * 16.0,
             });
         }
@@ -2904,7 +2912,11 @@ impl App {
                 truncate(&row.label, name_chars),
                 String::new(), // state is a greyscale glyph, not text
                 format_cpu(row.cpu),
-                format_bytes(row.memory),
+                if row.partial {
+                    format!(">={}", format_bytes(row.memory))
+                } else {
+                    format_bytes(row.memory)
+                },
                 format_short_count(p.threads),
                 format_compact_duration(p.cpu_time),
                 format_compact_duration(p.age_secs),
@@ -5051,7 +5063,11 @@ impl App {
                 vec![
                     truncate(&group.user, 32),
                     group.processes.len().to_string(),
-                    format_bytes(Metric::Value(group.memory)),
+                    if group.partial {
+                        format!(">={}", format_bytes(Metric::Value(group.memory)))
+                    } else {
+                        format_bytes(Metric::Value(group.memory))
+                    },
                     format!("{:.1}% CPU", group.cpu),
                 ]
             },

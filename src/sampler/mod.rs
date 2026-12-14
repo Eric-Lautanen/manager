@@ -100,8 +100,11 @@ impl<S: Source, C: Clock> Sampler<S, C> {
         snap.own_tick_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         snap.taken_at_wall = self.clock.now_wall();
         snap.taken_at_mono = self.clock.now_mono();
+        // Sources report cumulative counters. Keep the untouched sample for the next tick's
+        // deltas: storing the converted snapshot made rates feed back into the next rate.
+        let raw = snap.clone();
         let Some(prev) = self.previous.clone() else {
-            self.remember(&mut snap);
+            self.remember(&mut snap, raw);
             return Ok(snap);
         };
 
@@ -111,7 +114,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
         // A sub-second sample has wall delta 0, which is normal and must not discard it.
         if mono <= 0.0 || (wall - mono).abs() > MAX_CLOCK_SKEW_SECS {
             mark_rates_unavailable(&mut snap);
-            self.remember(&mut snap);
+            self.remember(&mut snap, raw);
             return Ok(snap);
         }
 
@@ -130,7 +133,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
         if let (Some((pu, pk)), Some((nu, nk))) = (prev_busy, now_busy) {
             let delta = (nu + nk) - (pu + pk);
             snap.system.cpu_total =
-                Metric::Value((100.0 * delta as f64 / denom).clamp(0.0, 100.0 * cpu_count) as f32);
+                Metric::Value((100.0 * delta / denom).clamp(0.0, 100.0 * cpu_count) as f32);
         }
 
         for (i, core) in snap.system.cores.iter_mut().enumerate() {
@@ -201,11 +204,11 @@ impl<S: Source, C: Clock> Sampler<S, C> {
                 unattributed: Metric::Value((busy - attributed).max(0.0)),
             };
         }
-        self.remember(&mut snap);
+        self.remember(&mut snap, raw);
         Ok(snap)
     }
 
-    fn remember(&mut self, snap: &mut Snapshot) {
+    fn remember(&mut self, snap: &mut Snapshot, raw: Snapshot) {
         // Startup/services change slowly: refresh every 20 ticks (about 10 s) and only for
         // real OS sources, keeping scripted scenarios deterministic. Each sample() starts
         // with empty lists, so the cached copy must be attached to EVERY snapshot or the
@@ -229,7 +232,7 @@ impl<S: Source, C: Clock> Sampler<S, C> {
             points.drain(..points.len() - HISTORY_POINTS);
         }
         snap.history = points;
-        self.previous = Some(snap.clone());
+        self.previous = Some(raw);
     }
 }
 
@@ -243,13 +246,23 @@ fn rate_per_second(previous: Metric<f64>, current: Metric<f64>, seconds: f64) ->
 
 fn mark_rates_unavailable(snap: &mut Snapshot) {
     let reason = Metric::Unavailable(Unavailable::Unknown);
+    let rate_reason: Metric<f64> = Metric::Unavailable(Unavailable::Unknown);
     snap.system.cpu_total = reason;
     for core in &mut snap.system.cores {
         core.usage = reason;
     }
     for process in &mut snap.processes {
         process.cpu_pct = reason;
+        process.disk_read_bps = rate_reason;
+        process.disk_write_bps = rate_reason;
     }
+    // A clock jump makes every delta meaningless, not just CPU — raw byte counters must
+    // never be shown as a rate after the sanity check discards the tick.
+    snap.system.disk_read_bps = rate_reason;
+    snap.system.disk_write_bps = rate_reason;
+    snap.system.net_rx_bps = rate_reason;
+    snap.system.net_tx_bps = rate_reason;
+    snap.churn = 0;
     snap.ledger.busy = reason;
     snap.ledger.attributed = reason;
     snap.ledger.unattributed = reason;
@@ -258,9 +271,11 @@ fn mark_rates_unavailable(snap: &mut Snapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{CoreRecord, CpuKind, ProcessRecord};
     use crate::sys::fake::{FakeSource, SCENARIOS};
     use crate::time::Clock;
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::rc::Rc;
 
     #[derive(Clone)]
@@ -354,6 +369,11 @@ mod tests {
         let snap = s.tick().unwrap();
         assert_eq!(snap.system.cpu_total.reason(), Some(Unavailable::Unknown));
         assert_eq!(snap.ledger.busy.reason(), Some(Unavailable::Unknown));
+        assert_eq!(
+            snap.system.disk_read_bps.reason(),
+            Some(Unavailable::Unknown)
+        );
+        assert_eq!(snap.system.net_rx_bps.reason(), Some(Unavailable::Unknown));
     }
 
     #[test]
@@ -372,6 +392,60 @@ mod tests {
         reuse_clock.advance(1, 1000);
         let snap = reuse.tick().unwrap();
         assert!(snap.exited.iter().any(|e| e.id.pid == 200));
+    }
+
+    /// A source whose counters grow by a fixed amount every tick, so every rate is constant.
+    #[derive(Default)]
+    struct CountingSource(u64);
+
+    impl Source for CountingSource {
+        fn sample(&mut self) -> Result<Snapshot, SourceError> {
+            let t = self.0;
+            self.0 += 1;
+            let mut snap = Snapshot::empty();
+            snap.taken_at_wall = 1_765_123_200 + t as i64;
+            snap.taken_at_mono = t * 1_000_000;
+            snap.system.cores = vec![CoreRecord {
+                usage: Metric::Value(t as f32 * 0.5),
+                frequency_mhz: Metric::Unavailable(Unavailable::NotSupported),
+                kind: CpuKind::Unknown,
+            }];
+            snap.system.disk_read_bps = Metric::Value(t as f64 * 100.0);
+            snap.system.disk_write_bps = Metric::Value(t as f64 * 200.0);
+            snap.system.net_rx_bps = Metric::Value(t as f64 * 300.0);
+            snap.system.net_tx_bps = Metric::Value(t as f64 * 400.0);
+            snap.churn = t;
+            snap.processes.push(ProcessRecord::new(1, 1_000, "p"));
+            Ok(snap)
+        }
+
+        fn capabilities(&self) -> BTreeSet<Capability> {
+            BTreeSet::new()
+        }
+
+        fn name(&self) -> String {
+            "counting".into()
+        }
+    }
+
+    #[test]
+    fn rates_stay_constant_after_many_ticks() {
+        // Cumulative counters must not be replaced by the derived rates between ticks:
+        // otherwise tick 3 computes (C3 - rate2) / dt instead of (C3 - C2) / dt.
+        let clock = AdvanceClock::new(1_765_123_200, 0);
+        let mut s = Sampler::new(CountingSource::default(), clock.clone());
+        s.tick().unwrap();
+        let expected = [50.0; 4]; // each counter grows 100 per 2 s
+        for want in expected {
+            clock.advance(2, 2_000); // clock is in milliseconds
+            let snap = s.tick().unwrap();
+            assert_eq!(snap.system.disk_read_bps.value(), Some(want));
+            assert_eq!(snap.system.disk_write_bps.value(), Some(want * 2.0));
+            assert_eq!(snap.system.net_rx_bps.value(), Some(want * 3.0));
+            assert_eq!(snap.system.net_tx_bps.value(), Some(want * 4.0));
+            assert_eq!(snap.system.cores[0].usage.value(), Some(25.0));
+            assert_eq!(snap.churn, 1);
+        }
     }
 
     #[test]

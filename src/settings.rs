@@ -96,6 +96,15 @@ impl Settings {
         }
     }
 
+    /// One vocabulary for booleans in `manager.cfg` and in `manager settings key=value`.
+    fn parse_bool(value: &str) -> Option<bool> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" => Some(true),
+            "false" | "0" | "off" => Some(false),
+            _ => None,
+        }
+    }
+
     fn from_text(text: &str) -> Self {
         let mut s = Self::default();
         for line in text.lines() {
@@ -109,12 +118,8 @@ impl Settings {
             let key = key.trim();
             let value = value.trim();
             match key {
-                "launch_at_login" => {
-                    s.launch_at_login = value.eq_ignore_ascii_case("true") || value == "1"
-                }
-                "start_minimized" => {
-                    s.start_minimized = value.eq_ignore_ascii_case("true") || value == "1"
-                }
+                "launch_at_login" => s.launch_at_login = Self::parse_bool(value).unwrap_or(false),
+                "start_minimized" => s.start_minimized = Self::parse_bool(value).unwrap_or(false),
                 "refresh_ms" => s.refresh_ms = value.parse().unwrap_or(s.refresh_ms),
                 "cpu_convention" => {
                     s.cpu_convention = if value.eq_ignore_ascii_case("core") {
@@ -131,18 +136,14 @@ impl Settings {
                     }
                 }
                 "only_my_processes" => {
-                    s.only_my_processes = value.eq_ignore_ascii_case("true") || value == "1"
+                    s.only_my_processes = Self::parse_bool(value).unwrap_or(false)
                 }
-                "hide_system" => s.hide_system = value.eq_ignore_ascii_case("true") || value == "1",
-                "auto_update" => {
-                    s.auto_update =
-                        !matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "off")
-                }
-                "notifications" => {
-                    s.notifications = value.eq_ignore_ascii_case("true") || value == "1"
-                }
+                "hide_system" => s.hide_system = Self::parse_bool(value).unwrap_or(false),
+                // auto_update defaults to on; only an explicit false turns it off.
+                "auto_update" => s.auto_update = Self::parse_bool(value).unwrap_or(true),
+                "notifications" => s.notifications = Self::parse_bool(value).unwrap_or(false),
                 "native_notifications" => {
-                    s.native_notifications = value.eq_ignore_ascii_case("true") || value == "1"
+                    s.native_notifications = Self::parse_bool(value).unwrap_or(false)
                 }
                 "theme" => {
                     s.theme = match value.to_ascii_lowercase().as_str() {
@@ -243,11 +244,7 @@ impl Settings {
         let (key, value) = assignment.split_once('=').ok_or("expected key=value")?;
         let (key, value) = (key.trim(), value.trim());
         let boolean = |value: &str| -> Result<bool, String> {
-            match value.to_ascii_lowercase().as_str() {
-                "true" | "1" | "on" => Ok(true),
-                "false" | "0" | "off" => Ok(false),
-                _ => Err(format!("{key} must be true or false")),
-            }
+            Self::parse_bool(value).ok_or_else(|| format!("{key} must be true or false"))
         };
         match key {
             "launch_at_login" | "start_minimized" => {
@@ -311,6 +308,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_spellings_agree_between_config_and_set() {
+        let s = Settings::from_text(
+            "notifications = on\nstart_minimized = OFF\nauto_update = off\nlaunch_at_login = 1\n",
+        );
+        assert!(
+            s.notifications,
+            "`on` is valid in settings set but was ignored on load"
+        );
+        assert!(!s.start_minimized);
+        assert!(!s.auto_update);
+        assert!(s.launch_at_login);
+        let mut s = Settings::default();
+        assert_eq!(s.set("notifications = on").unwrap(), "notifications = on");
+        assert!(s.notifications);
+    }
 
     #[test]
     fn settings_round_trip_keeps_unknown_keys() {

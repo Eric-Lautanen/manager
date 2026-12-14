@@ -178,7 +178,15 @@ pub struct UserGroup<'a> {
     pub processes: Vec<&'a ProcessRecord>,
     pub memory: u64,
     pub cpu: f32,
+    /// Some members' memory or CPU was unavailable, so these totals are lower bounds.
+    pub partial: bool,
     pub unknown_user: bool,
+}
+
+fn is_partial(processes: &[&ProcessRecord]) -> bool {
+    processes
+        .iter()
+        .any(|p| p.mem.reason().is_some() || p.cpu_pct.reason().is_some())
 }
 
 /// Group the live process list by OS user. An unavailable owner is shown as a separate
@@ -197,11 +205,13 @@ pub fn users(snapshot: &Snapshot) -> Vec<UserGroup<'_>> {
         .map(|(user, processes)| {
             let memory = processes.iter().filter_map(|p| p.mem.value()).sum();
             let cpu = processes.iter().filter_map(|p| p.cpu_pct.value()).sum();
+            let partial = is_partial(&processes);
             UserGroup {
                 user,
                 processes,
                 memory,
                 cpu,
+                partial,
                 unknown_user: false,
             }
         })
@@ -209,11 +219,13 @@ pub fn users(snapshot: &Snapshot) -> Vec<UserGroup<'_>> {
     if !unknown.is_empty() {
         let memory = unknown.iter().filter_map(|p| p.mem.value()).sum();
         let cpu = unknown.iter().filter_map(|p| p.cpu_pct.value()).sum();
+        let partial = is_partial(&unknown);
         out.push(UserGroup {
             user: "unknown owner".into(),
             processes: unknown,
             memory,
             cpu,
+            partial,
             unknown_user: true,
         });
     }
@@ -226,6 +238,8 @@ pub struct AppGroup<'a> {
     pub name: String,
     pub members: Vec<&'a ProcessRecord>,
     pub memory: u64,
+    /// Some members' memory was unavailable, so the group total is a lower bound.
+    pub partial: bool,
     pub heuristic: bool,
 }
 
@@ -254,10 +268,12 @@ pub fn app_groups(snapshot: &Snapshot) -> Vec<AppGroup<'_>> {
         .map(|(name, members)| {
             let memory = members.iter().filter_map(|p| p.mem.value()).sum();
             let heuristic = members.iter().all(|p| p.app_family.is_none());
+            let partial = members.iter().any(|p| p.mem.reason().is_some());
             AppGroup {
                 name,
                 members,
                 memory,
+                partial,
                 heuristic,
             }
         })
@@ -296,14 +312,16 @@ fn parse_size(text: &str) -> Option<u64> {
 
 fn parse_term(raw: &str) -> Term<'_> {
     let raw = raw.trim();
-    if let Some(rest) = raw.strip_prefix("not ") {
-        return Term::Not(Box::new(parse_term(rest)));
-    }
+    // Conventional precedence: `or` < `and` < `not`. Checking `not` first made
+    // `not cpu>50 or mem>1g` negate both atoms instead of only the first.
     if let Some((a, b)) = raw.split_once(" or ") {
         return Term::Or(Box::new(parse_term(a)), Box::new(parse_term(b)));
     }
     if let Some((a, b)) = raw.split_once(" and ") {
         return Term::And(Box::new(parse_term(a)), Box::new(parse_term(b)));
+    }
+    if let Some(rest) = raw.strip_prefix("not ") {
+        return Term::Not(Box::new(parse_term(rest)));
     }
     for (prefix, op) in [("cpu>", Op::Gt), ("cpu<", Op::Lt), ("cpu=", Op::Eq)] {
         if let Some(v) = raw.strip_prefix(prefix) {
@@ -478,6 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn group_totals_with_unavailable_members_are_marked_partial() {
+        let mut s = snapshot();
+        // The first sample has no CPU rate at all; give every process one so only the
+        // injected memory gap makes a group partial.
+        for p in &mut s.processes {
+            p.cpu_pct = Metric::Value(1.0);
+        }
+        assert!(users(&s).iter().all(|g| !g.partial));
+        assert!(app_groups(&s).iter().all(|g| !g.partial));
+        s.processes[0].mem = Metric::Unavailable(crate::model::Unavailable::AccessDenied);
+        assert!(users(&s).iter().any(|g| g.partial));
+        assert!(app_groups(&s).iter().any(|g| g.partial));
+    }
+
+    #[test]
     fn saved_filters_parse() {
         let filters = parse_saved_filters("# saved\nhungry = cpu>50 and mem>100m\n").unwrap();
         assert_eq!(filters["hungry"], "cpu>50 and mem>100m");
@@ -493,6 +526,9 @@ mod tests {
         assert_eq!(filter(&s, "cpu>50").len(), 1);
         assert_eq!(filter(&s, "cpu>50 and user:user").len(), 1);
         assert_eq!(filter(&s, "not cpu>50").len(), 3);
+        // `not` binds to the next atom, not to the whole boolean expression.
+        assert_eq!(filter(&s, "not cpu>50 or mem>400m").len(), 4);
+        assert_eq!(filter(&s, "not cpu>50 and pid:100").len(), 0);
         assert_eq!(filter(&s, "mem>400m").len(), 1);
         assert_eq!(filter(&s, "pid:100").len(), 1);
         assert_eq!(filter(&s, "browser").len(), 2);

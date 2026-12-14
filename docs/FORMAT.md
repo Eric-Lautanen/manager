@@ -148,10 +148,11 @@ io: pid:1234@1765123200000 disk.read > 10m
 
 ## Exports
 
-CSV (neutralise cells starting with `=`, `+`, `-`, `@`), JSON (same schema as a snapshot),
-Markdown table, and a plain-text indented process tree. `export csv|md|tree` honours `--top`,
-`--sort` and `--filter`; `export json` exports the whole snapshot. Every export honours the
-redaction defaults.
+CSV (neutralise cells starting with `=`, `+`, `-`, `@`), JSON, Markdown table, and a
+plain-text indented process tree. `export json` emits a reduced row schema —
+`{"processes":[{"pid","start","name","state","cpu_pct","mem"}]}` — **not** a snapshot file;
+use `snapshot save` for the full schema above. Every export honours `--top`, `--sort` and
+`--filter` and the redaction defaults.
 
 ## Audit log
 

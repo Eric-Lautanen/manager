@@ -510,9 +510,10 @@ This mattered because agents are a first-class consumer (AGENTS.md §1).
   with an actionable message instead of an empty successful list. Live tests skip their
   assertions there rather than failing by construction.
 
-**Trade-off:** `export json` still exports the whole snapshot (ignoring `--top`/`--sort`), since
-that is what a snapshot consumer expects; `export csv|md|tree` apply the filters. This is
-documented rather than silently changing the JSON shape.
+**Trade-off:** `export json` emits the same reduced row shape as the text exports and honours
+`--top`/`--sort`/`--filter`, rather than a full snapshot; `snapshot save` remains the full-fidelity
+machine state. The earlier plan to make `export json` ignore those flags was never implemented, so
+`docs/FORMAT.md` now states the shape the CLI actually emits.
 
 ## 2026-12-09 — tray and threshold notifications
 
