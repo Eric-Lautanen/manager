@@ -5424,6 +5424,11 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let mut app = App::new(first, capabilities, rx, source_name);
     app.headless = true;
     app.native_shield = native_shield;
+    if !native_shield {
+        // Without the emoji shield there is no reason to consult OS fonts: the
+        // committed golden must be byte-identical on every OS.
+        app.fonts = FontSystem::load_embedded_headless();
+    }
     // Golden renders must not depend on the user's config or last session:
     // every byte comes from the scripted source and this explicit spec. This
     // also keeps `--render` and the in-process golden test byte-identical even

@@ -37,6 +37,9 @@ pub struct FontSystem {
     /// draw. Stays `None` until then, so a plain document never touches the
     /// disk.
     fallback: RefCell<Option<fallback::Chain>>,
+    /// Headless renders use embedded faces only, so their bytes never depend on
+    /// which fonts the machine has installed.
+    no_fallback: bool,
 }
 
 /// Key for the rasterized-glyph cache: face index, char, pixel size in 1/16 px,
@@ -60,7 +63,17 @@ impl FontSystem {
             faces,
             cache: RefCell::new(HashMap::new()),
             fallback: RefCell::new(None),
+            no_fallback: false,
         }
+    }
+
+    /// [`Self::load_embedded`] without OS font fallback, for `--render` and
+    /// golden tests. Any codepoint Liberation cannot draw gets a procedural
+    /// shape or `.notdef`, identically on every OS.
+    pub fn load_embedded_headless() -> Self {
+        let mut fonts = Self::load_embedded();
+        fonts.no_fallback = true;
+        fonts
     }
 
     /// Run `f` against the fallback chain, building it on first use.
@@ -68,7 +81,10 @@ impl FontSystem {
     /// The `RefCell` borrow is released before the value is returned, so a
     /// caller can hold the resulting `Rc<Glyph>` while other code borrows the
     /// chain again.
-    fn with_fallback<T>(&self, f: impl FnOnce(&mut fallback::Chain) -> T) -> T {
+    fn with_fallback<T: Default>(&self, f: impl FnOnce(&mut fallback::Chain) -> T) -> T {
+        if self.no_fallback {
+            return T::default();
+        }
         let mut slot = self.fallback.borrow_mut();
         let chain = slot.get_or_insert_with(fallback::Chain::new);
         f(chain)
