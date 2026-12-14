@@ -593,8 +593,18 @@ fn notify_reports_custom_window_delivery() {
     let out = invoke(&["--json", "notify", "agent check"]);
     assert!(out.status.success());
     let value = manager::io::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
-    assert_eq!(value.get("ok").and_then(|v| v.as_bool()), Some(true));
-    assert!(value.get("delivery").and_then(|v| v.as_str()).is_some());
+    let delivery = value
+        .get("delivery")
+        .and_then(|v| v.as_str())
+        .expect("delivery label");
+    let ok = value.get("ok").and_then(|v| v.as_bool()).expect("ok flag");
+    // Only Windows draws its own topmost popup. Other platforms report their
+    // native helper, or "unavailable" when no helper exists on the runner.
+    assert_eq!(ok, delivery != "unavailable");
+    if cfg!(target_os = "windows") {
+        assert_eq!(delivery, "custom window");
+        assert!(ok);
+    }
 }
 
 #[test]
