@@ -147,7 +147,9 @@ fn errors_are_structured_and_get_distinct_exit_codes() {
 
 #[test]
 fn json_errors_are_machine_readable() {
-    let out = invoke(&["--json", "info", "no-such-process"]);
+    // macOS has no live process source, so use the scripted one to test the
+    // not-found contract itself rather than the OS's capability set.
+    let out = invoke(&["--json", "--source=fake:steady", "info", "no-such-process"]);
     assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8_lossy(&out.stderr);
     let value = manager::io::json::parse(err.trim()).expect("JSON error object");
