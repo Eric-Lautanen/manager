@@ -151,6 +151,9 @@ pub struct SearchSpec<'a> {
     pub focused: bool,
     /// Headless renders must not consult OS emoji fonts (golden determinism).
     pub headless: bool,
+    /// Opt in to the real emoji on a headless render (README screenshots), so
+    /// they match the live window. Golden renders leave this off.
+    pub native_shield: bool,
 }
 
 /// Paint the bar. `hover` drives subtle button/tab highlighting.
@@ -320,7 +323,8 @@ pub fn paint(
     } else {
         theme.fg
     };
-    if search.headless || !cfg!(target_os = "windows") {
+    let bar_shield = (search.headless && !search.native_shield) || !cfg!(target_os = "windows");
+    if bar_shield {
         let sx = lay.shield.x + lay.shield.w / 2.0;
         for i in 0..8 {
             let w = if i < 4 {

@@ -749,6 +749,8 @@ pub struct App {
     icon_cache_max: usize,
     /// Headless renders must not consult OS emoji fonts (golden determinism).
     headless: bool,
+    /// Headless README renders opt in to the live emoji shield.
+    native_shield: bool,
     /// Real Windows program icons, keyed by image path. `None` means "looked
     /// up, no icon" so a missing icon is not re-queried every frame.
     icon_cache:
@@ -894,6 +896,7 @@ impl App {
             last_theme_check: 0,
             icon_cache_max: 256,
             headless: false,
+            native_shield: false,
             icon_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             mouse_x: 0.0,
             mouse_y: 0.0,
@@ -4533,6 +4536,7 @@ impl Handler for App {
                 text: &self.search,
                 focused: self.search_focus,
                 headless: self.headless,
+                native_shield: self.native_shield,
             },
         );
         self.paint_status(canvas);
@@ -5344,6 +5348,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
     let mut view = "processes";
     let mut detail = false;
     let mut ticks = 2usize;
+    let mut native_shield = false;
     for item in spec {
         if let Some(v) = item.strip_prefix("source=") {
             source_name = v.into();
@@ -5370,6 +5375,9 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         }
         if let Some(v) = item.strip_prefix("ticks=") {
             ticks = v.parse().unwrap_or(2).max(2);
+        }
+        if item == "shield=emoji" {
+            native_shield = true;
         }
         if !item.contains('=') {
             out = item.clone();
@@ -5415,6 +5423,7 @@ pub fn render_headless(spec: &[String]) -> Result<()> {
         .map_err(|e| crate::error::Error::Usage(e.to_string()))?;
     let mut app = App::new(first, capabilities, rx, source_name);
     app.headless = true;
+    app.native_shield = native_shield;
     // Golden renders must not depend on the user's config or last session:
     // every byte comes from the scripted source and this explicit spec. This
     // also keeps `--render` and the in-process golden test byte-identical even
